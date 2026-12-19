@@ -10,6 +10,9 @@ from configuration.settings import defaults
 
 
 def obtener_siguiente_id(hoja):
+    # reservar_ids no repite IDs tras eliminar registros (ver WorksheetProxy)
+    if hasattr(hoja, "reservar_ids"):
+        return hoja.reservar_ids(1)
     return hoja.count() + 1
 
 
