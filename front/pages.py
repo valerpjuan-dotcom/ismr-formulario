@@ -44,6 +44,7 @@ from data.mongo.usuarios_repo import actualizar_password, crear_usuario, listar_
 from data.mongo.casos_repo import conectar_sheet_casos, guardar_borrador, cargar_borrador, eliminar_borrador
 from service.auth_service import verificar_credenciales, logout
 from front.styles import inyectar_css_selector
+from front.edicion import tabla_editable, panel_eliminacion, mostrar_flash
 
 
 def login_page():
@@ -4029,7 +4030,7 @@ def formulario_casos(tipo="individual"):
                     st.error(f"❌ El caso '{ot_te}' ya existe en esta hoja")
                 else:
                     timestamp = datetime.now(tz=_BOGOTA).strftime("%Y-%m-%d %H:%M:%S")
-                    id_caso   = hoja_casos.count() + 1
+                    id_caso   = hoja_casos.reservar_ids(1)
                     hoja_casos.append_row([
                         id_caso, timestamp, tipo_estudio, ot_te.strip(),
                         str(fecha_expedicion_ot) if fecha_expedicion_ot else "",
@@ -4103,7 +4104,7 @@ def formulario_casos(tipo="individual"):
                     ])
                     hechos_guardados = 0
                     if st.session_state.hechos:
-                        _start_hecho = hoja_hechos.count() + 1
+                        _start_hecho = hoja_hechos.reservar_ids(len(st.session_state.hechos))
                         _rows_hechos = [
                             [
                                 _start_hecho + i, id_caso, ot_te.strip(),
@@ -4123,7 +4124,7 @@ def formulario_casos(tipo="individual"):
                     # Perfiles individuales (perfil antiguo individual)
                     _fuente_perfiles = st.session_state.perfiles if es_individual else st.session_state.get("perfiles_col", [])
                     if _fuente_perfiles:
-                        _start_perfil = hoja_perfiles.count() + 1
+                        _start_perfil = hoja_perfiles.reservar_ids(len(_fuente_perfiles))
                         _rows_perfiles = [
                             [
                                 _start_perfil + i, id_caso, ot_te.strip(),
@@ -4146,9 +4147,9 @@ def formulario_casos(tipo="individual"):
                         perfiles_guardados = len(_rows_perfiles)
                     pa_guardados = 0
                     if st.session_state.perfiles_actuales:
-                        _start_pa = hoja_perfiles_actuales.count() + 1
-                        _start_ic = hoja_instancias_comunes.count() + 1
-                        _start_oo = hoja_otras_orgs.count() + 1
+                        _start_pa = hoja_perfiles_actuales.reservar_ids(len(st.session_state.perfiles_actuales))
+                        _start_ic = hoja_instancias_comunes.reservar_ids(sum(len(_p.get("instancias_comunes", [])) for _p in st.session_state.perfiles_actuales))
+                        _start_oo = hoja_otras_orgs.reservar_ids(sum(len(_p.get("otras_orgs", [])) for _p in st.session_state.perfiles_actuales))
                         _rows_pa, _rows_ic, _rows_oo = [], [], []
                         _ic_offset, _oo_offset = 0, 0
                         for i, pa in enumerate(st.session_state.perfiles_actuales):
@@ -4237,7 +4238,7 @@ def formulario_casos(tipo="individual"):
                         pa_guardados = len(_rows_pa)
                     antecedentes_guardados = 0
                     if st.session_state.antecedentes:
-                        _start_ant = hoja_antecedentes.count() + 1
+                        _start_ant = hoja_antecedentes.reservar_ids(len(st.session_state.antecedentes))
                         _rows_ant = [
                             [
                                 _start_ant + i, id_caso, ot_te.strip(),
@@ -4258,7 +4259,7 @@ def formulario_casos(tipo="individual"):
                         antecedentes_guardados = len(_rows_ant)
                     desp_guardados = 0
                     if st.session_state.desplazamientos:
-                        _start_desp = hoja_desplazamientos.count() + 1
+                        _start_desp = hoja_desplazamientos.reservar_ids(len(st.session_state.desplazamientos))
                         _rows_desp = [
                             [
                                 _start_desp + i, id_caso, ot_te.strip(),
@@ -4278,7 +4279,7 @@ def formulario_casos(tipo="individual"):
                         desp_guardados = len(_rows_desp)
                     ver_guardados = 0
                     if st.session_state.verificaciones:
-                        _start_ver = hoja_verificaciones.count() + 1
+                        _start_ver = hoja_verificaciones.reservar_ids(len(st.session_state.verificaciones))
                         _rows_ver = [
                             [
                                 _start_ver + i, id_caso, ot_te.strip(),
@@ -4346,6 +4347,7 @@ def panel_visualizacion():
         st.error("⛔ Acceso restringido a administradores."); return
     import io
     st.title("📊 Casos Registrados"); st.markdown("---")
+    mostrar_flash()
     tab_ind, tab_col = st.tabs(["👤 Individual", "👥 Colectivo"])
     for tab, tipo in [(tab_ind, "individual"), (tab_col, "colectivo")]:
         with tab:
@@ -4354,7 +4356,19 @@ def panel_visualizacion():
              hoja_instancias_comunes_v, hoja_otras_orgs_v, sheet_url) = conectar_sheet_casos(tipo)
             if hoja_casos is None: st.error(f"No se pudo conectar a la hoja {tipo}"); continue
 
-            sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9 = st.tabs(["📋 Casos", "⚠️ Hechos de Riesgo", "🧑‍🤝‍🧑 Perfil Antiguo", "📁 Antecedentes", "🎯 Perfil Actual", "🚗 Desplazamientos", "✅ Verificaciones", "🏛️ Instancias Comunes", "🤝 Otras Orgs"])
+            _hijos = [hoja_hechos, hoja_perfiles, hoja_antecedentes_v, hoja_perfiles_actuales_v,
+                      hoja_desplazamientos_v, hoja_verificaciones_v, hoja_instancias_comunes_v,
+                      hoja_otras_orgs_v]
+            modo_edicion = st.toggle("✏️ Modo edición", key=f"modo_edicion_{tipo}",
+                                     help="Permite modificar las casillas. Cada cambio se revisa y confirma antes de guardarse.")
+
+            def _tabla(df_mostrar, proxy, etiqueta, _tipo=tipo, _modo=modo_edicion, _hijos=_hijos):
+                if _modo:
+                    tabla_editable(df_mostrar, proxy, _tipo, etiqueta, proxies_hijos=_hijos)
+                else:
+                    st.dataframe(df_mostrar, use_container_width=True, hide_index=True)
+
+            sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10 = st.tabs(["📋 Casos", "⚠️ Hechos de Riesgo", "🧑‍🤝‍🧑 Perfil Antiguo", "📁 Antecedentes", "🎯 Perfil Actual", "🚗 Desplazamientos", "✅ Verificaciones", "🏛️ Instancias Comunes", "🤝 Otras Orgs", "🗑️ Eliminar / Papelera"])
 
             try: datos   = hoja_casos.get_all_records()
             except: datos = []
@@ -4401,7 +4415,7 @@ def panel_visualizacion():
                     if riesgo     != "Todos" and "Nivel de Riesgo" in df.columns: df_f = df_f[df_f["Nivel de Riesgo"] == riesgo]
                     if analista_f != "Todos" and "Analista"        in df.columns: df_f = df_f[df_f["Analista"]        == analista_f]
                     st.subheader(f"📋 Resultados ({len(df_f)} casos)")
-                    st.dataframe(df_f, use_container_width=True, hide_index=True)
+                    _tabla(df_f, hoja_casos, "Casos")
                 else: st.info(f"📭 No hay casos {tipo}s registrados")
 
             with sub2:
@@ -4412,7 +4426,7 @@ def panel_visualizacion():
                     c3.metric("Casos con hechos", df_h["ID_Caso"].nunique()       if "ID_Caso"       in df_h.columns else 0)
                     tipo_f = st.selectbox("Filtrar por Tipo", ["Todos"]+sorted(df_h["Tipo de Hecho"].unique().tolist()) if "Tipo de Hecho" in df_h.columns else ["Todos"], key=f"tipo_hecho_{tipo}")
                     df_hf = df_h[df_h["Tipo de Hecho"] == tipo_f].copy() if tipo_f != "Todos" else df_h.copy()
-                    st.dataframe(df_hf, use_container_width=True, hide_index=True)
+                    _tabla(df_hf, hoja_hechos, "Hechos")
                 else: st.info("📭 No hay hechos de riesgo registrados")
 
             with sub3:
@@ -4420,7 +4434,7 @@ def panel_visualizacion():
                     c1,c2,c3 = st.columns(3)
                     c1.metric("Total Perfiles",    len(df_p))
                     c2.metric("Casos con perfiles", df_p["ID_Caso"].nunique() if "ID_Caso" in df_p.columns else 0)
-                    st.dataframe(df_p, use_container_width=True, hide_index=True)
+                    _tabla(df_p, hoja_perfiles, "Perfil Antiguo")
                 else: st.info("📭 No hay perfiles registrados")
 
             with sub4:
@@ -4428,7 +4442,7 @@ def panel_visualizacion():
                     c1,c2 = st.columns(2)
                     c1.metric("Total Antecedentes",    len(df_a))
                     c2.metric("Casos con antecedentes", df_a["ID_Caso"].nunique() if "ID_Caso" in df_a.columns else 0)
-                    st.dataframe(df_a, use_container_width=True, hide_index=True)
+                    _tabla(df_a, hoja_antecedentes_v, "Antecedentes")
                 else: st.info("📭 No hay antecedentes registrados")
 
             with sub5:
@@ -4436,7 +4450,7 @@ def panel_visualizacion():
                     c1, c2 = st.columns(2)
                     c1.metric("Total Perfiles Actuales", len(df_pa))
                     c2.metric("Casos con perfil actual", df_pa["ID_Caso"].nunique() if "ID_Caso" in df_pa.columns else 0)
-                    st.dataframe(df_pa, use_container_width=True, hide_index=True)
+                    _tabla(df_pa, hoja_perfiles_actuales_v, "Perfil Actual")
                 else: st.info("📭 No hay perfiles actuales registrados")
 
             with sub6:
@@ -4446,7 +4460,7 @@ def panel_visualizacion():
                     c2.metric("Casos con desplazamiento", df_d["ID_Caso"].nunique() if "ID_Caso" in df_d.columns else 0)
                     motivo_f = st.selectbox("Filtrar por Motivo", ["Todos"] + sorted(df_d["Motivo Desplazamiento"].unique().tolist()) if "Motivo Desplazamiento" in df_d.columns else ["Todos"], key=f"motivo_desp_{tipo}")
                     df_df = df_d[df_d["Motivo Desplazamiento"] == motivo_f].copy() if motivo_f != "Todos" else df_d.copy()
-                    st.dataframe(df_df, use_container_width=True, hide_index=True)
+                    _tabla(df_df, hoja_desplazamientos_v, "Desplazamientos")
                 else: st.info("📭 No hay desplazamientos registrados")
 
             with sub7:
@@ -4456,7 +4470,7 @@ def panel_visualizacion():
                     c2.metric("Casos con verificación", df_ver["ID_Caso"].nunique() if "ID_Caso" in df_ver.columns else 0)
                     fuente_f = st.selectbox("Filtrar por Fuente", ["Todos"] + sorted(df_ver["Fuente Verificacion"].unique().tolist()) if "Fuente Verificacion" in df_ver.columns else ["Todos"], key=f"fuente_ver_{tipo}")
                     df_verf = df_ver[df_ver["Fuente Verificacion"] == fuente_f].copy() if fuente_f != "Todos" else df_ver.copy()
-                    st.dataframe(df_verf, use_container_width=True, hide_index=True)
+                    _tabla(df_verf, hoja_verificaciones_v, "Verificaciones")
                 else: st.info("📭 No hay verificaciones registradas")
 
             with sub8:
@@ -4466,7 +4480,7 @@ def panel_visualizacion():
                     c2.metric("Perfiles con instancias", df_ic["ID_Perfil_Actual"].nunique() if "ID_Perfil_Actual" in df_ic.columns else 0)
                     inst_f = st.selectbox("Filtrar por Instancia", ["Todos"] + sorted(df_ic["Instancias Partido"].dropna().unique().tolist()) if "Instancias Partido" in df_ic.columns else ["Todos"], key=f"inst_f_{tipo}")
                     df_icf = df_ic[df_ic["Instancias Partido"] == inst_f].copy() if inst_f != "Todos" else df_ic.copy()
-                    st.dataframe(df_icf, use_container_width=True, hide_index=True)
+                    _tabla(df_icf, hoja_instancias_comunes_v, "Instancias Comunes")
                 else: st.info("📭 No hay registros de instancias en Partido Comunes")
 
             with sub9:
@@ -4476,8 +4490,11 @@ def panel_visualizacion():
                     c2.metric("Perfiles con org.", df_oo["ID_Perfil_Actual"].nunique() if "ID_Perfil_Actual" in df_oo.columns else 0)
                     tipo_org_f = st.selectbox("Filtrar por Tipo", ["Todos"] + sorted(df_oo["Tipo Org"].dropna().unique().tolist()) if "Tipo Org" in df_oo.columns else ["Todos"], key=f"tipo_org_f_{tipo}")
                     df_oof = df_oo[df_oo["Tipo Org"] == tipo_org_f].copy() if tipo_org_f != "Todos" else df_oo.copy()
-                    st.dataframe(df_oof, use_container_width=True, hide_index=True)
+                    _tabla(df_oof, hoja_otras_orgs_v, "Otras Orgs")
                 else: st.info("📭 No hay registros de otras organizaciones")
+
+            with sub10:
+                panel_eliminacion(tipo, hoja_casos, _hijos, df)
 
 
             st.markdown("---")
