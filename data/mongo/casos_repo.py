@@ -365,6 +365,65 @@ class WorksheetProxy:
         self._col = coleccion
         self._cabeceras = cabeceras
 
+    # ── Metadatos ─────────────────────────────────────────────────────────────
+
+    @property
+    def coleccion(self):
+        """Colección MongoDB subyacente (para operaciones de administración)."""
+        return self._col
+
+    @property
+    def nombre(self) -> str:
+        return self._col.name
+
+    @property
+    def cabeceras(self) -> list:
+        return list(self._cabeceras)
+
+    @property
+    def campo_id(self) -> str:
+        """Primera cabecera = identificador del registro (ID_Caso, ID_Hecho, ...)."""
+        return self._cabeceras[0]
+
+    # ── IDs consecutivos seguros ──────────────────────────────────────────────
+
+    def _max_id_existente(self) -> int:
+        maximo = 0
+        for v in self._col.distinct(self.campo_id):  # IDs pueden ser int o texto
+            try:
+                maximo = max(maximo, int(str(v).strip()))
+            except (TypeError, ValueError):
+                continue
+        return maximo
+
+    def asegurar_contador(self) -> None:
+        """Crea el contador de IDs de la colección si no existe, partiendo del
+        mayor ID actual. Debe llamarse ANTES de borrar registros, para que los
+        IDs eliminados nunca se vuelvan a asignar."""
+        contadores = self._col.database["_contadores"]
+        if contadores.find_one({"_id": self.nombre}) is None:
+            contadores.update_one(
+                {"_id": self.nombre},
+                {"$max": {"seq": self._max_id_existente()}},
+                upsert=True,
+            )
+
+    def reservar_ids(self, n: int = 1) -> int:
+        """Reserva `n` IDs consecutivos de forma atómica y devuelve el primero.
+        A diferencia de count()+1, no repite IDs tras eliminar registros ni
+        cuando dos analistas guardan al mismo tiempo."""
+        if n <= 0:
+            return 0
+        from pymongo import ReturnDocument
+        self.asegurar_contador()
+        doc = self._col.database["_contadores"].find_one_and_update(
+            {"_id": self.nombre},
+            {"$inc": {"seq": int(n)}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return int(doc["seq"]) - int(n) + 1
+
     # ── Lectura ───────────────────────────────────────────────────────────────
 
     def get_all_records(self) -> list:
