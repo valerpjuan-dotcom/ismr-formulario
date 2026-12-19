@@ -114,6 +114,27 @@ def aplicar_cambios(proxy, cambios: list, usuario: str, tipo: str,
     return resultado
 
 
+# ── Añadir registros a un caso existente ─────────────────────────────────────
+
+def agregar_registro(proxy, valores: dict, usuario: str, tipo: str) -> tuple[bool, str]:
+    """Inserta un registro nuevo (hecho, perfil, antecedente, ...) asociado a un
+    caso existente. El ID se reserva con el contador, así nunca se repite."""
+    try:
+        nuevo_id = proxy.reservar_ids(1)
+        fila = dict(valores)
+        fila[proxy.campo_id] = nuevo_id
+        proxy.append_row([fila.get(c, "") for c in proxy.cabeceras])
+    except Exception as e:
+        logger.exception("Error al añadir registro en %s", proxy.nombre)
+        return False, f"No se pudo añadir el registro: {e}"
+
+    registrar_auditoria(proxy.coleccion.database, "agregar", usuario, tipo=tipo,
+                        coleccion=proxy.nombre, id_registro=str(nuevo_id),
+                        ot_te=str(valores.get("OT-TE", "")),
+                        detalle=f"Nuevo {proxy.campo_id} {nuevo_id}")
+    return True, f"Registro {proxy.campo_id} {nuevo_id} añadido a {valores.get('OT-TE', '')}."
+
+
 # ── Papelera ─────────────────────────────────────────────────────────────────
 
 def mover_caso_a_papelera(proxy_casos, proxies_hijos: list, ot_te: str,
