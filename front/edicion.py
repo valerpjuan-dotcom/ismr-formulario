@@ -5,6 +5,7 @@ Herramientas de administración dentro de "📊 Ver Datos":
   - Papelera (restaurar / eliminar definitivamente) e historial de auditoría
 """
 import hmac
+import re
 import time
 
 import pandas as pd
@@ -23,8 +24,10 @@ from data.diccionarios import (
 )
 from data.mongo.admin_repo import (
     aplicar_cambios, mover_caso_a_papelera, listar_papelera,
-    restaurar_de_papelera, purgar_de_papelera, listar_auditoria,
+    restaurar_de_papelera, purgar_de_papelera, listar_auditoria, agregar_registro,
 )
+from data.mongo.casos_repo import WorksheetProxy, _CABECERAS_CASOS
+from configuration.settings import TAB_NOMBRES
 
 # ── Catálogos para las casillas especiales ───────────────────────────────────
 
@@ -222,6 +225,9 @@ def tabla_editable(df_vista: pd.DataFrame, proxy, tipo: str, etiqueta: str,
         column_config=config, hide_index=True, use_container_width=True, num_rows="fixed",
     )
 
+    if not es_casos:
+        formulario_agregar(proxy, tipo, etiqueta, proxies_hijos or [], df_raw)
+
     # ── Detectar cambios ─────────────────────────────────────────────────────
     cambios, errores = [], []
     filas_tocadas = set()
@@ -341,6 +347,9 @@ def _verificar_clave(ingresada: str) -> tuple[bool, str]:
 def panel_eliminacion(tipo: str, proxy_casos, proxies_hijos: list, df_casos: pd.DataFrame):
     db = proxy_casos.coleccion.database
 
+    panel_agregar_general(tipo, proxies_hijos)
+    st.markdown("---")
+
     st.subheader("🗑️ Eliminar caso")
     st.caption("El caso y todos sus registros asociados (hechos, perfiles, antecedentes, "
                "desplazamientos, verificaciones…) se mueven a la papelera. El OT-TE queda "
@@ -443,3 +452,165 @@ def panel_eliminacion(tipo: str, proxy_casos, proxies_hijos: list, df_casos: pd.
                      use_container_width=True, hide_index=True)
     else:
         st.info("Aún no hay cambios registrados.")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Añadir registros (hechos, perfiles, antecedentes, ...) a una OT existente
+# ═════════════════════════════════════════════════════════════════════════════
+
+_ETIQUETAS_TABLA = {
+    "ID_Hecho": "⚠️ Hechos de Riesgo", "ID_Perfil": "🧑‍🤝‍🧑 Perfil Antiguo",
+    "ID_Antecedente": "📁 Antecedentes", "ID_Perfil_Actual": "🎯 Perfil Actual",
+    "ID_Desplazamiento": "🚗 Desplazamientos", "ID_Verificacion": "✅ Verificaciones",
+    "ID_Instancia_Comunes": "🏛️ Instancias Comunes", "ID_Otra_Org": "🤝 Otras Orgs",
+}
+# Campo mínimo que debe diligenciarse en cada tabla
+_OBLIGATORIOS = {
+    "ID_Hecho": ["Tipo de Hecho"], "ID_Perfil": ["Modo de Participación"],
+    "ID_Antecedente": ["Registra OT Antecedentes"], "ID_Desplazamiento": ["Motivo Desplazamiento"],
+    "ID_Verificacion": ["Fuente Verificacion"], "ID_Instancia_Comunes": ["Instancias Partido"],
+    "ID_Otra_Org": ["Tipo Org"],
+}
+_CAMPOS_AUTOMATICOS = {"ID_Caso", "OT-TE", "ID_Perfil_Actual", "Analista", "Usuario Analista", "Timestamp"}
+_CAMPOS_LARGOS = {"Descripcion", "Criterios Verificacion"}
+_PREFIJOS_NUMERICOS = ("Ambito ", "Col ", "Num ")
+_SIN_DATO = "— Sin dato —"
+_RE_FECHA_HECHO = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
+
+
+def _proxy_casos(tipo: str, db):
+    return WorksheetProxy(db[f"casos_{TAB_NOMBRES[tipo]['casos'].lower()}"], _CABECERAS_CASOS)
+
+
+def _es_numerica(campo: str, existentes: list) -> bool:
+    llenos = [v for v in existentes if v not in ("", None)]
+    if llenos:
+        return all(isinstance(v, int) and not isinstance(v, bool) for v in llenos)
+    return campo.startswith(_PREFIJOS_NUMERICOS)
+
+
+def _widget_campo(campo: str, valores: dict, existentes: list, k):
+    """Dibuja el control adecuado para un campo y devuelve su valor."""
+    cat = _catalogo(campo)
+    multiple = any(" | " in str(v) for v in existentes)
+
+    # Municipio dependiente del departamento elegido en el mismo formulario
+    for c_dep, c_mun in _PARES_DEP_MUN:
+        if campo == c_mun and valores.get(c_dep) in _MUNICIPIOS:
+            cat = _MUNICIPIOS[valores[c_dep]]
+
+    if campo in _CAMPOS_LARGOS:
+        return st.text_area(campo, key=k(campo)).strip()
+    if campo == "Fecha del Hecho":
+        return st.text_input(campo, placeholder="AAAA, AAAA-MM o AAAA-MM-DD", key=k(campo)).strip()
+    if cat is not None:
+        opciones = [o for o in cat if isinstance(o, str) and o and o != "Seleccione..."]
+        if multiple:
+            return " | ".join(st.multiselect(campo, opciones, key=k(campo)))
+        valor = st.selectbox(campo, [_SIN_DATO] + opciones, key=k(campo))
+        return "" if valor == _SIN_DATO else valor
+    if _es_numerica(campo, existentes):
+        return int(st.number_input(campo, min_value=0, step=1, value=0, key=k(campo)))
+    return st.text_input(campo, key=k(campo)).strip()
+
+
+def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
+                       df_existente: pd.DataFrame | None = None, prefijo: str = "add"):
+    """Formulario para añadir un registro nuevo a una OT ya registrada."""
+    clave = f"{prefijo}_{tipo}_{etiqueta}"
+    version = st.session_state.setdefault(f"{clave}_v", 0)
+    k = lambda nombre: f"{clave}_{nombre}_{version}"
+    campo_id = proxy.campo_id
+    nombre_tabla = _ETIQUETAS_TABLA.get(campo_id, etiqueta)
+
+    with st.expander(f"➕ Añadir {nombre_tabla} a una OT existente"):
+        db = proxy.coleccion.database
+        casos = _proxy_casos(tipo, db).get_all_records()
+        ots = sorted({str(c.get("OT-TE")) for c in casos if c.get("OT-TE")})
+        if not ots:
+            st.info("No hay casos registrados.")
+            return
+        ot = st.selectbox("OT-TE del caso *", ["Seleccione..."] + ots, key=k("ot"))
+        if ot == "Seleccione...":
+            st.caption("Seleccione la OT a la que le falta información.")
+            return
+        caso = next(c for c in casos if str(c.get("OT-TE")) == ot)
+        id_caso = _nativo(caso.get("ID_Caso"))
+
+        df_ex = df_existente if df_existente is not None else pd.DataFrame(proxy.get_all_records())
+        if not df_ex.empty and "ID_Caso" in df_ex.columns:
+            ya = int((df_ex["ID_Caso"].astype(str) == str(id_caso)).sum())
+            st.caption(f"Esta OT ya tiene {ya} registro(s) en {nombre_tabla}.")
+
+        # Instancias Comunes / Otras Orgs cuelgan de un Perfil Actual
+        id_pa = None
+        if "ID_Perfil_Actual" in proxy.cabeceras and campo_id != "ID_Perfil_Actual":
+            ppa = next((p for p in proxies_hijos if p.campo_id == "ID_Perfil_Actual"), None)
+            pas = [r for r in (ppa.get_all_records() if ppa else [])
+                   if str(r.get("ID_Caso")) == str(id_caso)]
+            if not pas:
+                st.warning("Esta OT no tiene Perfil Actual. Añádalo primero en 🎯 Perfil Actual.")
+                return
+            opciones_pa = {f"Perfil Actual #{_nativo(p['ID_Perfil_Actual'])}": _nativo(p["ID_Perfil_Actual"])
+                           for p in pas}
+            id_pa = opciones_pa[st.selectbox("Perfil Actual al que pertenece *",
+                                             list(opciones_pa), key=k("pa"))]
+
+        campos = [c for c in proxy.cabeceras if c != campo_id and c not in _CAMPOS_AUTOMATICOS]
+        valores = {}
+        cols = st.columns(2)
+        for i, campo in enumerate(campos):
+            existentes = df_ex[campo].tolist() if campo in df_ex.columns else []
+            if campo in _CAMPOS_LARGOS:
+                valores[campo] = _widget_campo(campo, valores, existentes, k)
+            else:
+                with cols[i % 2]:
+                    valores[campo] = _widget_campo(campo, valores, existentes, k)
+
+        # ── Validaciones ────────────────────────────────────────────────────
+        errores = []
+        for obligatorio in _OBLIGATORIOS.get(campo_id, []):
+            if not str(valores.get(obligatorio, "")).strip():
+                errores.append(f"Diligencie el campo obligatorio: {obligatorio}.")
+        if not any(str(v).strip() not in ("", "0") for v in valores.values()):
+            errores.append("Diligencie al menos un campo.")
+        fecha = valores.get("Fecha del Hecho", "")
+        if fecha and not _RE_FECHA_HECHO.match(fecha):
+            errores.append("La fecha del hecho debe tener formato AAAA, AAAA-MM o AAAA-MM-DD.")
+        for c_dep, c_mun in _PARES_DEP_MUN:
+            dep, mun = valores.get(c_dep, ""), valores.get(c_mun, "")
+            if dep and mun and dep in _MUNICIPIOS and mun not in _MUNICIPIOS[dep]:
+                errores.append(f"El municipio '{mun}' no pertenece a '{dep}'.")
+
+        for e in errores:
+            st.caption(f"⚠️ {e}")
+        confirmo = st.checkbox(f"Confirmo que deseo añadir este registro a {ot}", key=k("conf"))
+        if st.button(f"➕ Añadir a {ot}", type="primary", use_container_width=True,
+                     disabled=bool(errores) or not confirmo, key=k("btn")):
+            valores.update({
+                "ID_Caso": id_caso, "OT-TE": ot,
+                "Analista": st.session_state.get("nombre_completo", ""),
+                "Usuario Analista": st.session_state.get("username", ""),
+            })
+            if id_pa is not None:
+                valores["ID_Perfil_Actual"] = id_pa
+            ok, msg = agregar_registro(proxy, valores, st.session_state.get("username", ""), tipo)
+            _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
+            if ok:
+                st.session_state[f"{clave}_v"] = version + 1
+            st.rerun()
+
+
+def panel_agregar_general(tipo: str, proxies_hijos: list):
+    """Selector de tabla para añadir registros aunque la tabla aún esté vacía."""
+    st.subheader("➕ Añadir información a una OT")
+    st.caption("Use esta sección para añadir hechos, perfiles, antecedentes, etc. a una OT ya "
+               "registrada, incluso si esa tabla todavía no tiene registros.")
+    disponibles = {p.campo_id: p for p in proxies_hijos
+                   if p is not None and p.campo_id in _ETIQUETAS_TABLA}
+    if not disponibles:
+        return
+    por_etiqueta = {_ETIQUETAS_TABLA[c]: c for c in disponibles}
+    elegido = por_etiqueta[st.selectbox("¿Qué desea añadir?", list(por_etiqueta),
+                                        key=f"gen_tabla_{tipo}")]
+    formulario_agregar(disponibles[elegido], tipo, elegido, proxies_hijos, prefijo="gen")
