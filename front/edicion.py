@@ -25,6 +25,7 @@ from data.diccionarios import (
 from data.mongo.admin_repo import (
     aplicar_cambios, mover_caso_a_papelera, listar_papelera,
     restaurar_de_papelera, purgar_de_papelera, listar_auditoria, agregar_registro,
+    mover_registro_a_papelera,
 )
 from data.mongo.casos_repo import WorksheetProxy, _CABECERAS_CASOS
 from configuration.settings import TAB_NOMBRES
@@ -227,6 +228,7 @@ def tabla_editable(df_vista: pd.DataFrame, proxy, tipo: str, etiqueta: str,
 
     if not es_casos:
         formulario_agregar(proxy, tipo, etiqueta, proxies_hijos or [], df_raw)
+        formulario_eliminar_registro(proxy, tipo, etiqueta, proxies_hijos or [], df_raw)
 
     # ── Detectar cambios ─────────────────────────────────────────────────────
     cambios, errores = [], []
@@ -411,13 +413,24 @@ def panel_eliminacion(tipo: str, proxy_casos, proxies_hijos: list, df_casos: pd.
         st.info("La papelera está vacía.")
     for it in items:
         pid = it["_id"]
-        with st.expander(f"{it.get('ot_te')} — eliminado por {it.get('eliminado_por')} "
+        es_registro = it.get("clase") == "registro"
+        if es_registro:
+            titulo = (f"{_ETIQUETAS_TABLA.get(it.get('campo_id'), it.get('campo_id'))} "
+                      f"#{it.get('id_registro')} de {it.get('ot_te')}")
+        else:
+            titulo = f"📋 Caso completo {it.get('ot_te')}"
+        with st.expander(f"{titulo} — eliminado por {it.get('eliminado_por')} "
                          f"el {it.get('eliminado_en')}"):
             st.write(f"**Motivo:** {it.get('motivo', '')}")
-            st.write(f"**Registros asociados guardados:** {it.get('total_hijos', 0)}")
+            if es_registro:
+                if it.get("total_hijos"):
+                    st.write(f"**Registros dependientes guardados:** {it.get('total_hijos')}")
+            else:
+                st.write(f"**Registros asociados guardados:** {it.get('total_hijos', 0)}")
             c1, c2 = st.columns(2)
             with c1:
-                if st.button("♻️ Restaurar caso", key=f"rest_{pid}", use_container_width=True):
+                if st.button("♻️ Restaurar registro" if es_registro else "♻️ Restaurar caso",
+                             key=f"rest_{pid}", use_container_width=True):
                     ok, msg = restaurar_de_papelera(db, pid, st.session_state.username)
                     _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
                     st.rerun()
@@ -599,6 +612,81 @@ def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
             if ok:
                 st.session_state[f"{clave}_v"] = version + 1
             st.rerun()
+
+
+def _resumen_registro(fila: dict, campo_id: str) -> str:
+    """Texto corto para reconocer un registro en el selector de eliminación."""
+    partes = [f"#{_texto(fila.get(campo_id))}", _texto(fila.get("OT-TE"))]
+    for campo in ("Tipo de Hecho", "Fecha del Hecho", "Municipio", "Modo de Participación",
+                  "Estructura", "Tipo Ruta Antecedente", "OT-TE Antecede", "Motivo Desplazamiento",
+                  "Municipio Destino", "Fuente Verificacion", "Nombre Fuente", "Nivel Educativo",
+                  "Instancias Partido", "Tipo Org", "Nombre Org"):
+        v = _texto(fila.get(campo))
+        if v:
+            partes.append(v[:40])
+        if len(partes) >= 5:
+            break
+    return " · ".join(partes)
+
+
+def formulario_eliminar_registro(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
+                                 df_raw: pd.DataFrame):
+    """Elimina UN registro de la tabla (p. ej. un solo hecho) sin tocar el caso."""
+    campo_id = proxy.campo_id
+    nombre_tabla = _ETIQUETAS_TABLA.get(campo_id, etiqueta)
+    clave = f"delreg_{tipo}_{etiqueta}"
+    version = st.session_state.setdefault(f"{clave}_v", 0)
+    k = lambda nombre: f"{clave}_{nombre}_{version}"
+
+    with st.expander(f"🗑️ Eliminar un registro de {nombre_tabla}"):
+        if not _clave_configurada():
+            st.warning("🔒 Falta configurar `clave_eliminacion` en los Secrets de Streamlit.")
+            return
+        filas = df_raw.to_dict("records")
+        opciones = {_resumen_registro(f, campo_id): f for f in filas}
+        sel = st.selectbox("Registro a eliminar", ["Seleccione..."] + list(opciones), key=k("sel"))
+        if sel == "Seleccione...":
+            st.caption("Solo se elimina el registro elegido; el caso y sus demás registros no cambian.")
+            return
+        fila = opciones[sel]
+        id_reg = _nativo(fila.get(campo_id))
+        dependientes = []
+        if campo_id == "ID_Perfil_Actual":
+            dependientes = [p for p in proxies_hijos if p is not None
+                            and p.campo_id in ("ID_Instancia_Comunes", "ID_Otra_Org")]
+            n_dep = sum(p.coleccion.count_documents(
+                {"ID_Perfil_Actual": {"$in": list({id_reg, str(id_reg)})}}) for p in dependientes)
+            if n_dep:
+                st.warning(f"Este Perfil Actual tiene {n_dep} registro(s) en Instancias Comunes / "
+                           f"Otras Orgs que también se moverán a la papelera.")
+        st.dataframe(pd.DataFrame([{c: _texto(v) for c, v in fila.items()}]),
+                     use_container_width=True, hide_index=True)
+
+        motivo = st.text_area("Motivo de la eliminación *", key=k("motivo"),
+                              placeholder="Ej.: hecho duplicado / registrado en la OT equivocada")
+        clave_ing = st.text_input("Clave maestra de eliminación *", type="password", key=k("clave"))
+        confirmo = st.checkbox(f"Confirmo que deseo eliminar {campo_id} {id_reg} de {_texto(fila.get('OT-TE'))}",
+                               key=k("conf"))
+        if st.button("🗑️ Mover registro a papelera", type="primary", use_container_width=True,
+                     key=k("btn")):
+            if len(motivo.strip()) < 10:
+                st.error("❌ Escriba un motivo (mínimo 10 caracteres).")
+            elif not confirmo:
+                st.error("❌ Marque la casilla de confirmación.")
+            else:
+                ok_clave, msg = _verificar_clave(clave_ing)
+                if not ok_clave:
+                    st.error(msg)
+                else:
+                    db = proxy.coleccion.database
+                    ok, msg = mover_registro_a_papelera(
+                        proxy, id_reg, dependientes, _proxy_casos(tipo, db).nombre,
+                        st.session_state.get("username", ""), tipo, motivo.strip())
+                    _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
+                    st.session_state[f"{clave}_v"] = version + 1
+                    st.session_state[f"edv_{tipo}_{etiqueta}"] = \
+                        st.session_state.get(f"edv_{tipo}_{etiqueta}", 0) + 1
+                    st.rerun()
 
 
 def panel_agregar_general(tipo: str, proxies_hijos: list):
