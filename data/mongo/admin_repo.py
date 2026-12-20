@@ -190,11 +190,90 @@ def mover_caso_a_papelera(proxy_casos, proxies_hijos: list, ot_te: str,
                   f"asociados. El OT-TE quedó libre para volver a registrarse.")
 
 
+def mover_registro_a_papelera(proxy, id_registro, proxies_dependientes: list,
+                              coleccion_casos: str, usuario: str, tipo: str,
+                              motivo: str) -> tuple[bool, str]:
+    """
+    Mueve UN registro (p. ej. un hecho de riesgo) a la papelera sin tocar el
+    caso. Si el registro es un Perfil Actual, se llevan también sus Instancias
+    Comunes y Otras Organizaciones (proxies_dependientes).
+    """
+    col = proxy.coleccion
+    db = col.database
+    campo_id = proxy.campo_id
+    registro = col.find_one({campo_id: {"$in": _variantes(id_registro)}})
+    if not registro:
+        return False, f"No existe el registro {campo_id} {id_registro} (¿ya fue eliminado?)."
+
+    try:
+        proxy.asegurar_contador()  # el ID eliminado no se reutiliza
+    except Exception:
+        logger.exception("No se pudo asegurar contador de %s", proxy.nombre)
+
+    hijos = {}
+    if campo_id == "ID_Perfil_Actual":
+        filtro_dep = {"ID_Perfil_Actual": {"$in": _variantes(id_registro)}}
+        hijos = {p.nombre: list(p.coleccion.find(filtro_dep)) for p in proxies_dependientes}
+    total_hijos = sum(len(v) for v in hijos.values())
+    ot_te = str(registro.get("OT-TE", ""))
+
+    try:
+        db[COL_PAPELERA].insert_one({
+            "clase": "registro", "tipo": tipo, "ot_te": ot_te,
+            "id_caso": registro.get("ID_Caso"), "campo_id": campo_id,
+            "id_registro": registro.get(campo_id), "coleccion": col.name,
+            "coleccion_casos": coleccion_casos,
+            "eliminado_por": usuario, "eliminado_en": _ahora(), "motivo": motivo,
+            "registro": registro, "hijos": hijos, "total_hijos": total_hijos,
+        })
+    except Exception as e:
+        logger.exception("Error guardando registro en papelera")
+        return False, f"No se pudo copiar a la papelera; no se eliminó nada. ({e})"
+
+    try:
+        for p in proxies_dependientes if hijos else []:
+            p.coleccion.delete_many({"ID_Perfil_Actual": {"$in": _variantes(id_registro)}})
+        col.delete_one({"_id": registro["_id"]})
+    except Exception as e:
+        logger.exception("Error eliminando registro %s", id_registro)
+        return False, f"El registro quedó copiado en la papelera pero falló el borrado: {e}. Reintente."
+
+    registrar_auditoria(db, "eliminar registro", usuario, tipo=tipo, coleccion=col.name,
+                        id_registro=str(id_registro), ot_te=ot_te, motivo=motivo,
+                        detalle=(f"{total_hijos} registros dependientes movidos a papelera"
+                                 if total_hijos else ""))
+    extra = f" junto con {total_hijos} registros dependientes" if total_hijos else ""
+    return True, f"{campo_id} {id_registro} de {ot_te} movido a la papelera{extra}."
+
+
+def _restaurar_registro(db, doc, usuario: str) -> tuple[bool, str]:
+    ot_te = doc.get("ot_te", "")
+    etiqueta = f"{doc.get('campo_id')} {doc.get('id_registro')}"
+    col_casos = db[doc["coleccion_casos"]]
+    if not col_casos.find_one({"ID_Caso": {"$in": _variantes(doc.get("id_caso"))}}):
+        return False, (f"El caso {ot_te} ya no está activo (puede estar en la papelera). "
+                       f"Restaure primero el caso y luego este registro.")
+    try:
+        db[doc["coleccion"]].insert_one(doc["registro"])
+        for nombre_col, registros in (doc.get("hijos") or {}).items():
+            if registros:
+                db[nombre_col].insert_many(registros, ordered=False)
+    except Exception as e:
+        logger.exception("Error restaurando %s", etiqueta)
+        return False, f"Error al restaurar (la copia sigue en la papelera): {e}"
+
+    db[COL_PAPELERA].delete_one({"_id": doc["_id"]})
+    registrar_auditoria(db, "restaurar registro", usuario, tipo=doc.get("tipo"),
+                        coleccion=doc["coleccion"], id_registro=str(doc.get("id_registro")),
+                        ot_te=ot_te)
+    return True, f"{etiqueta} restaurado en {ot_te}."
+
+
 def listar_papelera(db, tipo: str) -> list:
     try:
         return list(db[COL_PAPELERA].find(
             {"tipo": tipo},
-            {"caso": 0, "hijos": 0}).sort("eliminado_en", -1))
+            {"caso": 0, "hijos": 0, "registro": 0}).sort("eliminado_en", -1))
     except Exception:
         logger.exception("No se pudo leer la papelera")
         return []
@@ -204,6 +283,8 @@ def restaurar_de_papelera(db, id_papelera, usuario: str) -> tuple[bool, str]:
     doc = db[COL_PAPELERA].find_one({"_id": id_papelera})
     if not doc:
         return False, "El elemento ya no está en la papelera."
+    if doc.get("clase") == "registro":
+        return _restaurar_registro(db, doc, usuario)
     col_casos = db[doc["coleccion_casos"]]
     ot_te = doc["ot_te"]
     if col_casos.find_one({"OT-TE": ot_te}):
@@ -226,11 +307,16 @@ def restaurar_de_papelera(db, id_papelera, usuario: str) -> tuple[bool, str]:
 
 
 def purgar_de_papelera(db, id_papelera, usuario: str) -> tuple[bool, str]:
-    doc = db[COL_PAPELERA].find_one({"_id": id_papelera}, {"caso": 0, "hijos": 0})
+    doc = db[COL_PAPELERA].find_one({"_id": id_papelera}, {"caso": 0, "hijos": 0, "registro": 0})
     if not doc:
         return False, "El elemento ya no está en la papelera."
     db[COL_PAPELERA].delete_one({"_id": id_papelera})
+    es_registro = doc.get("clase") == "registro"
     registrar_auditoria(db, "purgar", usuario, tipo=doc.get("tipo"),
-                        coleccion=doc.get("coleccion_casos"), id_registro=str(doc.get("id_caso")),
+                        coleccion=doc.get("coleccion") if es_registro else doc.get("coleccion_casos"),
+                        id_registro=str(doc.get("id_registro") if es_registro else doc.get("id_caso")),
                         ot_te=doc.get("ot_te"))
+    if es_registro:
+        return True, (f"{doc.get('campo_id')} {doc.get('id_registro')} de {doc.get('ot_te')} "
+                      f"eliminado definitivamente.")
     return True, f"Caso {doc.get('ot_te')} eliminado definitivamente."
