@@ -1,6 +1,6 @@
 """
 Herramientas de administración dentro de "📊 Ver Datos":
-  - Tablas editables con confirmación (y listas desplegables en campos de catálogo)
+  - Tablas editables con confirmación (listas desplegables y checklist del formulario)
   - Eliminación de casos protegida por clave maestra + OT-TE  → papelera
   - Papelera (restaurar / eliminar definitivamente) e historial de auditoría
 """
@@ -8,6 +8,7 @@ import hmac
 import re
 import time
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -15,12 +16,14 @@ from data.diccionarios import (
     _ESTRUCTURAS, _ROLES, _LUGAR_ACREDITACION, _INSTITUCIONES,
     _MUNICIPIOS, _TIPOS_POBLACION, _GENEROS, _ORIENTACIONES_SEXUALES,
     _JEFATURA_HOGAR, _SI_NO_REPORTA, _SI_NO, _DISCAPACIDAD, _ETNIA, _CUIDADOR,
-    _PA_NIVEL_EDUCATIVO, _PA_FUENTE_INGRESOS, _PA_ESTADO_PROYECTO_ARN, _PA_ACTIVIDAD_ECONOMICA,
+    _PA_NIVEL_EDUCATIVO, _PA_ESTADO_PROYECTO_ARN, _PA_ACTIVIDAD_ECONOMICA,
     _PA_INSTANCIAS_PARTIDO, _PA_ROLES_PARTIDO, _PA_CONSEJERIA_NACIONAL, _PA_TIPO_ORG,
     _PA_AMBITO_ORG, _PA_ESCALA_ORG, _PA_CARGO_ELECCION, _TIPOS_RUTA_ANTECEDENTE,
     _TIPOS_HECHO, _TIPOS_ACTOR_GENERADOR, _MEDIOS_HECHO, _VICTIMAS_SITUACION_HECHO,
     _TIPOS_AMENAZA, _DESP_MOTIVOS, _DESP_FRECUENCIAS, _DESP_TIPOS_VIA, _DESP_DEPARTAMENTOS,
     _FUENTES_VERIFICACION, _VER_OPCIONES, _IMPACTO_SI_NR,
+    _SUBPOBLACIONES, _VICTIMA_CONFLICTO_ARMADO, _LIDER_SOCIAL_DDHH, _FACTORES_DIFER_COL,
+    _ACTIVIDADES_ECONOMICAS_COLECTIVO, _PA_MACROCASOS_JEP, _DESP_MEDIOS_TRANSPORTE,
 )
 from data.mongo.admin_repo import (
     aplicar_cambios, mover_caso_a_papelera, listar_papelera,
@@ -29,6 +32,7 @@ from data.mongo.admin_repo import (
 )
 from data.mongo.casos_repo import WorksheetProxy, _CABECERAS_CASOS
 from configuration.settings import TAB_NOMBRES
+from front.notificaciones import notificar, borradores_edicion
 
 # ── Catálogos para las casillas especiales ───────────────────────────────────
 
@@ -83,14 +87,15 @@ _CATALOGOS = {
     "Bloque de Operación": list(_ESTRUCTURAS.keys()),
     "Estructura": sorted({e for lst in _ESTRUCTURAS.values() for e in lst}),
     "Lugar de Acreditación": _LUGAR_ACREDITACION,
-    "Rol/Actividades": _ROLES,
     "Tipo Institución Penitenciaria": _INSTITUCIONES,
     "Pabellón Alta Seguridad": _SI_NO_TILDE,
     # Perfil actual
     "Nivel Educativo": _PA_NIVEL_EDUCATIVO,
-    "Fuente Principal de Ingresos": _PA_FUENTE_INGRESOS,
     "Estado Proyecto ARN": _PA_ESTADO_PROYECTO_ARN,
     "Actividad Economica": _PA_ACTIVIDAD_ECONOMICA,
+    "Familiar Parte Comunes": _SI_NO_REPORTA,
+    "Comparecencia JEP": _SI_NO_REPORTA,
+    "Participa Otras Org": _SI_NO,
     "Victima JEP": _SI_NO_REPORTA,
     "Participacion TOAR": _SI_NO_REPORTA,
     "Busqueda Desaparecidos": _SI_NO_REPORTA,
@@ -98,8 +103,6 @@ _CATALOGOS = {
     "Desminado": _SI_NO_REPORTA,
     "Cargo Eleccion": _PA_CARGO_ELECCION,
     # Instancias Comunes / Otras organizaciones
-    "Instancias Partido": _PA_INSTANCIAS_PARTIDO,
-    "Roles Partido": _PA_ROLES_PARTIDO,
     "Consejeria Nacional": _SI_NO,
     "Tipo Consejeria": _PA_CONSEJERIA_NACIONAL,
     "Tipo Org": _PA_TIPO_ORG,
@@ -118,8 +121,44 @@ _CATALOGOS = {
     # Verificaciones
     "Fuente Verificacion": _FUENTES_VERIFICACION,
 }
+# En el formulario colectivo estos campos son distintos (None = texto o número libre)
+_CATALOGOS_COLECTIVO = {"Factor Campesino": None, "Cargo Eleccion": _SI_NO}
 # Columnas cuyo nombre empieza por un prefijo comparten catálogo
 _CATALOGOS_PREFIJO = [("Imp ", _IMPACTO_SI_NR), ("V ", _VER_OPCIONES)]
+
+# ── Campos que en el formulario son checklist ("a | b | c" en la base) ────────
+
+_sin_seleccione = lambda opciones: [o for o in opciones if o != "Seleccione..."]
+_LISTAS = {
+    "Subpoblacion": _SUBPOBLACIONES,
+    "Factor Victima Conflicto Armado": _VICTIMA_CONFLICTO_ARMADO,
+    "Factor Lider Social DDHH": _LIDER_SOCIAL_DDHH,
+    "Rol/Actividades": _sin_seleccione(_ROLES),
+    "Macrocasos JEP": _PA_MACROCASOS_JEP,
+    "Macrocaso Victima": _PA_MACROCASOS_JEP,
+    "Instancias Partido": _sin_seleccione(_PA_INSTANCIAS_PARTIDO),
+    "Roles Partido": _sin_seleccione(_PA_ROLES_PARTIDO),
+    "Medios de Transporte": _DESP_MEDIOS_TRANSPORTE,
+    # Mismos nombres que _CRITERIOS_VER en front/pages.py
+    "Criterios Verificacion": ["Pertinencia", "Fiabilidad", "Suficiencia", "Veracidad", "Necesidad"],
+}
+_LISTAS_COLECTIVO = {"Comp Actividad Economica": _ACTIVIDADES_ECONOMICAS_COLECTIVO}
+# En colectivo estos se diligencian como cantidad por opción ("opción:3 | otra:1")
+_subfactores = {clave: [nombre for _, nombre in subs] for clave, _, subs in _FACTORES_DIFER_COL}
+_CONTEOS_COLECTIVO = {
+    "Subpoblacion": _SUBPOBLACIONES,
+    "Factor Discapacidad": _subfactores["discapacidad"],
+    "Factor Etnia": _subfactores["etnico"],
+    "Factor Cuidador": _subfactores["cuidadora"],
+    "Factor Victima Conflicto Armado": _subfactores["victima_ca"],
+    "Factor Lider Social DDHH": _subfactores["lider_ddhh"],
+}
+# Checklist que el formulario solo muestra si otro campo tiene cierto valor
+_DEPENDE_DE = {
+    "Macrocasos JEP": ("Comparecencia JEP", "SI"),
+    "Macrocaso Victima": ("Victima JEP", "SI"),
+    "Comp Actividad Economica": ("Comp Proyecto Productivo", "Sí"),
+}
 
 _PARES_DEP_MUN = [("Departamento", "Municipio"), ("Departamento Origen", "Municipio Origen"),
                   ("Departamento Destino", "Municipio Destino"), ("Departamento Org", "Municipio Org")]
@@ -127,13 +166,25 @@ _PARES_DEP_MUN = [("Departamento", "Municipio"), ("Departamento Origen", "Munici
 _COLUMNAS_BLOQUEADAS = {"Timestamp", "Analista", "Usuario Analista"}
 
 
-def _catalogo(columna: str):
+def _catalogo(columna: str, tipo: str = "individual"):
+    if tipo == "colectivo" and columna in _CATALOGOS_COLECTIVO:
+        return _CATALOGOS_COLECTIVO[columna]
     if columna in _CATALOGOS:
         return _CATALOGOS[columna]
     for prefijo, cat in _CATALOGOS_PREFIJO:
         if columna.startswith(prefijo):
             return cat
     return None
+
+
+def _campo_lista(columna: str, tipo: str):
+    """("lista"|"conteo", opciones) si el campo es un checklist del formulario; si no, None."""
+    if tipo == "colectivo":
+        if columna in _CONTEOS_COLECTIVO:
+            return "conteo", _CONTEOS_COLECTIVO[columna]
+        if columna in _LISTAS_COLECTIVO:
+            return "lista", _LISTAS_COLECTIVO[columna]
+    return ("lista", _LISTAS[columna]) if columna in _LISTAS else None
 
 
 def _nativo(v):
@@ -172,139 +223,361 @@ def _coercionar(original, nuevo):
     return nuevo
 
 
-def _flash(nivel: str, mensaje: str):
-    st.session_state.setdefault("flash_edicion", []).append((nivel, mensaje))
+def _avisar(ok: bool, titulo: str, mensaje: str):
+    """Cartel centrado con el resultado de una acción."""
+    notificar("success" if ok else "error", titulo if ok else "No se completó la acción", [mensaje])
 
 
-def mostrar_flash():
-    for nivel, msg in st.session_state.pop("flash_edicion", []):
-        getattr(st, nivel)(msg)
+def selector_estable(etiqueta: str, opciones: list, key: str, conservar: bool = True):
+    """st.selectbox que conserva lo elegido aunque cambien las opciones (Streamlit
+    lo reinicia cuando otro usuario agrega datos y la lista ya no es igual).
+    conservar: si lo elegido dejó de existir, mantenerlo (filtros) o volver a la
+    primera opción (selectores de registros)."""
+    opciones = list(opciones)
+    actual = st.session_state.get(key)
+    if actual is not None and actual not in opciones:
+        if conservar:
+            opciones.append(actual)
+        else:
+            actual = opciones[0]
+    marca = f"_ops_{key}"
+    if actual is not None and st.session_state.get(marca) != opciones:
+        st.session_state[key] = actual
+    st.session_state[marca] = opciones
+    return st.selectbox(etiqueta, opciones, key=key)
+
+
+def preparar_modo_edicion(tipo: str):
+    """Al volver a Ver Datos con cambios pendientes, reabre el modo edición."""
+    key = f"modo_edicion_{tipo}"
+    if key not in st.session_state:
+        st.session_state[key] = any(v for (t, _), v in borradores_edicion().items() if t == tipo)
+
+
+def _refrescar_tablas():
+    """Pide a las tablas que vuelvan a leer la base (tras añadir, quitar o restaurar)."""
+    st.session_state["_rev_tablas"] = st.session_state.get("_rev_tablas", 0) + 1
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Campos con checklist
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _partes(valor: str) -> list:
+    return list(dict.fromkeys(p.strip() for p in valor.split("|") if p.strip()))
+
+
+def _separar_conteos(valor: str, opciones: list) -> tuple[dict, list]:
+    """"Madre:2 | otro" → ({"Madre": 2}, ["otro"])"""
+    conteos, resto = {}, []
+    for parte in _partes(valor):
+        nombre, _, n = parte.rpartition(":")
+        if nombre.strip() in opciones and n.strip().isdigit():
+            conteos[nombre.strip()] = int(n)
+        else:
+            resto.append(parte)
+    return conteos, resto
+
+
+def _checklist(campo: str, tipo: str, guardado: str, actual: str, k) -> str:
+    """Dibuja el campo con las mismas opciones del formulario y devuelve el texto
+    a guardar. guardado: valor en la base; actual: valor con cambios sin guardar.
+    Lo que ya estaba guardado y no es una opción del formulario se muestra
+    marcado, para que no se borre sin que el usuario lo decida."""
+    modo, opciones = _campo_lista(campo, tipo)
+
+    def control(columna, dibujar, nombre, inicial, **kw):
+        key = k(f"{campo}_{nombre}")
+        if key not in st.session_state:
+            st.session_state[key] = inicial
+        return getattr(columna, dibujar)(key=key, **kw)
+
+    cols = st.columns(2)
+    if modo == "conteo":
+        previos, resto_g = _separar_conteos(guardado, opciones)
+        iniciales, resto_a = _separar_conteos(actual, opciones)
+        conteos = {op: int(control(cols[i % 2], "number_input", op, iniciales.get(op, 0),
+                                   label=op, min_value=0, step=1))
+                   for i, op in enumerate(opciones)}
+    else:
+        previos, conteos, iniciales = {}, {}, _partes(actual)
+        resto_g = [p for p in _partes(guardado) if p not in opciones]
+        resto_a = [p for p in iniciales if p not in opciones]
+        marcadas = [op for i, op in enumerate(opciones)
+                    if control(cols[i % 2], "checkbox", op, op in iniciales, label=op)]
+
+    extras = [op for op in dict.fromkeys(resto_g + resto_a)
+              if control(st, "checkbox", f"extra_{op}", op in resto_a,
+                         label=f"{op}  (valor anterior, no está en el formulario)")]
+
+    # Si queda igual a lo guardado se devuelve el mismo texto: así un orden
+    # distinto de las opciones no cuenta como cambio.
+    if modo == "conteo":
+        sin_ceros = lambda d: {o: n for o, n in d.items() if n}
+        if sin_ceros(conteos) == sin_ceros(previos) and set(extras) == set(resto_g):
+            return guardado
+        # El formulario guarda Subpoblacion con los ceros; los factores, sin ellos
+        return " | ".join([f"{o}:{n}" for o, n in conteos.items()
+                           if n or campo == "Subpoblacion"] + extras)
+    elegidas = marcadas + extras
+    return guardado if set(elegidas) == set(_partes(guardado)) else " | ".join(elegidas)
+
+
+def _panel_checklist(campos: list, campo_id: str, tipo: str, etiqueta: str, estado: dict):
+    """Edición de los campos de checklist (Streamlit no permite varias opciones
+    dentro de una casilla). Lo marcado queda en estado["listas"] como un cambio
+    sin guardar más de la tabla."""
+    base, mostrado, listas = estado["base"], estado["mostrado"], estado["listas"]
+    prefijo = f"lst_{tipo}_{etiqueta}"
+    with st.expander(f"☑️ Editar campos con checklist: {', '.join(campos)}", expanded=True):
+        nombres = {}
+        for i in base.index:
+            ot = _texto(base.at[i, "OT-TE"]) if "OT-TE" in base.columns else ""
+            nombres[f"{ot} · {campo_id} {_texto(base.at[i, campo_id])}"] = i
+        sel = selector_estable("Registro", ["Seleccione..."] + list(nombres),
+                               key=f"{prefijo}_reg", conservar=False)
+        if sel == "Seleccione...":
+            st.caption("Elija el registro para ver las mismas opciones del formulario.")
+            return
+        idx = nombres[sel]
+        id_reg = _texto(base.at[idx, campo_id])
+        campo = campos[0] if len(campos) == 1 else st.radio(
+            "Campo", campos, horizontal=True, key=f"{prefijo}_campo")
+        if len(campos) == 1:
+            st.markdown(f"**{campo}**")
+
+        otro, requerido = _DEPENDE_DE.get(campo, (None, None))
+        if otro in mostrado.columns and _texto(mostrado.at[idx, otro]) != requerido:
+            st.caption(f"ℹ️ En el formulario este campo solo se diligencia cuando «{otro}» es {requerido}.")
+
+        en_tabla = _texto(mostrado.at[idx, campo])
+        valor = _checklist(campo, tipo, _texto(base.at[idx, campo]),
+                           listas.get((id_reg, campo), en_tabla),
+                           lambda n: f"{prefijo}_{estado['version']}_{id_reg}_{n}")
+        if valor == en_tabla:
+            listas.pop((id_reg, campo), None)
+        else:
+            listas[(id_reg, campo)] = valor
 
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Tabla editable
 # ═════════════════════════════════════════════════════════════════════════════
 
+def _montar_tabla(estado: dict, fresco: pd.DataFrame, campo_id: str, filtro, pendientes: list) -> list:
+    """Toma una foto de los datos para el editor y le reaplica los cambios sin
+    guardar. Retorna los pendientes cuyo registro ya no existe en la tabla."""
+    estado["version"] = estado.get("version", 0) + 1
+    estado["base"] = fresco
+    estado["filtro"] = filtro
+    estado["rev"] = st.session_state.get("_rev_tablas", 0)
+    estado["forzar"] = False
+    estado["listas"] = {}       # los checklist sin guardar ya vienen en pendientes
+    mostrado = fresco.map(_texto)
+    fila_de = {_texto(v): i for i, v in fresco[campo_id].items()}
+    perdidos = []
+    for c in pendientes:
+        idx = fila_de.get(_texto(c["id"]))
+        if idx is None:
+            perdidos.append(c)
+        else:
+            mostrado.at[idx, c["campo"]] = _texto(c["despues"])
+    estado["mostrado"] = mostrado
+    return perdidos
+
+
 def tabla_editable(df_vista: pd.DataFrame, proxy, tipo: str, etiqueta: str,
-                   proxies_hijos: list | None = None):
+                   proxies_hijos: list | None = None, filtro=None):
     """Muestra df_vista como tabla editable. Los cambios no se guardan hasta
-    que el administrador los revisa y confirma."""
-    if df_vista is None or df_vista.empty or proxy is None:
-        st.dataframe(df_vista, use_container_width=True, hide_index=True)
-        return
+    que el administrador los revisa y confirma.
+
+    Streamlit reinicia el editor (y borra lo escrito) si cambian los datos que
+    recibe. Por eso se le entrega una foto fija ("mostrado") que solo se renueva
+    cuando hace falta; lo ya guardado se lleva en "base". Así, al guardar, el
+    usuario sigue en la misma fila y columna, y si otra persona modifica la base
+    no se pierden los cambios pendientes."""
+    clave = (tipo, etiqueta)
+    pendientes_todos = borradores_edicion()
+    pendientes = pendientes_todos.get(clave, [])
+    estado = st.session_state.setdefault("_tablas_edicion", {}).setdefault(
+        (st.session_state.get("username"), tipo, etiqueta), {})
+    key_editor = lambda: f"editor_{tipo}_{etiqueta}_{estado.get('version', 0)}"
+
+    montada = "base" in estado and key_editor() in st.session_state
+    cambio_filtro = montada and estado["filtro"] != filtro
+    if (not montada or estado["forzar"] or estado["rev"] != st.session_state.get("_rev_tablas", 0)
+            or (cambio_filtro and not pendientes)):
+        if df_vista is None or df_vista.empty or proxy is None:
+            st.dataframe(df_vista, use_container_width=True, hide_index=True)
+            return
+        # Con pendientes se respeta el filtro anterior solo si la tabla sigue montada
+        perdidos = _montar_tabla(estado, df_vista.astype(object).reset_index(drop=True),
+                                 proxy.campo_id, filtro, pendientes)
+        cambio_filtro = False
+        if perdidos:
+            notificar("warning", "Algunos cambios sin guardar se descartaron", [
+                f"{c['ot_te']} / {c['campo']}: {_texto(c['despues'])} (el registro ya no está en la tabla)"
+                for c in perdidos])
 
     campo_id = proxy.campo_id
     es_casos = campo_id == "ID_Caso"
-    df_raw = df_vista.astype(object)
-    df_str = df_raw.map(_texto)
+    base, mostrado = estado["base"], estado["mostrado"]
+    base_str = base.map(_texto)
 
-    bloqueadas = [c for c in df_str.columns
+    bloqueadas = [c for c in mostrado.columns
                   if c.startswith("ID_") or c in _COLUMNAS_BLOQUEADAS
                   or (c == "OT-TE" and not es_casos)]
+    con_lista = [c for c in mostrado.columns if c not in bloqueadas and _campo_lista(c, tipo)]
 
     config = {}
-    for col in df_str.columns:
+    for col in mostrado.columns:
         if col in bloqueadas:
             continue
-        cat = _catalogo(col)
-        existentes = [v for v in df_str[col].unique().tolist() if v]
-        # Campos de selección múltiple (valores "a | b") se editan como texto
+        if col in con_lista:
+            config[col] = st.column_config.TextColumn(
+                f"☑️ {col}", help="Se edita debajo de la tabla, con las opciones del formulario.")
+            continue
+        cat = _catalogo(col, tipo)
+        existentes = [v for v in mostrado[col].unique().tolist() if v]
+        # Un valor múltiple inesperado se deja como texto para no dañarlo
         if cat is None or any(" | " in v for v in existentes):
             continue
         opciones = [""] + list(dict.fromkeys(
             [o for o in cat if isinstance(o, str) and o and o != "Seleccione..."] + existentes))
         config[col] = st.column_config.SelectboxColumn(col, options=opciones, required=False)
 
-    ver_key = f"edv_{tipo}_{etiqueta}"
-    version = st.session_state.setdefault(ver_key, 0)
-
     st.caption("✏️ Modo edición: haga doble clic en una casilla para cambiarla. "
                "Las columnas grises (IDs, analista, fecha de registro) no son editables."
+               + (" Las columnas con ☑️ se editan debajo de la tabla, con su checklist." if con_lista else "")
                + ("" if es_casos else " El OT-TE se corrige desde la pestaña 📋 Casos."))
     editado = st.data_editor(
-        df_str, key=f"editor_{tipo}_{etiqueta}_{version}", disabled=bloqueadas,
+        mostrado, key=key_editor(), disabled=bloqueadas + con_lista,
         column_config=config, hide_index=True, use_container_width=True, num_rows="fixed",
     )
+    if con_lista:
+        _panel_checklist(con_lista, campo_id, tipo, etiqueta, estado)
+    # Espacio reservado: siempre lleva algún texto, porque Streamlit descarta los
+    # contenedores vacíos y al hacerlo cerraría los paneles de añadir y eliminar.
+    revision = st.container()
 
+    fresco = df_vista.astype(object).reset_index(drop=True)
     if not es_casos:
-        formulario_agregar(proxy, tipo, etiqueta, proxies_hijos or [], df_raw)
-        formulario_eliminar_registro(proxy, tipo, etiqueta, proxies_hijos or [], df_raw)
+        formulario_agregar(proxy, tipo, etiqueta, proxies_hijos or [], fresco)
+        formulario_eliminar_registro(proxy, tipo, etiqueta, proxies_hijos or [], fresco)
 
     # ── Detectar cambios ─────────────────────────────────────────────────────
     cambios, errores = [], []
     filas_tocadas = set()
-    editables = [c for c in df_str.columns if c not in bloqueadas]
-    nuevo_df = editado[editables].map(lambda v: "" if v is None else str(v).strip())
-    distintos = (nuevo_df != df_str[editables].map(str.strip)).stack()
-    for (idx, col), es_distinto in distintos.items():
-        if es_distinto:
-            nuevo_txt = nuevo_df.at[idx, col]
-            antes = _nativo(df_raw.at[idx, col])
-            despues = _coercionar(antes, nuevo_txt)
-            cambios.append({
-                "id": _nativo(df_raw.at[idx, campo_id]), "campo": col,
-                "antes": "" if antes is None else antes, "despues": despues,
-                "ot_te": df_str.at[idx, "OT-TE"] if "OT-TE" in df_str.columns else "",
-            })
-            filas_tocadas.add(idx)
+    editables = [c for c in mostrado.columns if c not in bloqueadas]
+    nuevo_df = editado[editables].map(lambda v: _texto(v).strip())
+    if estado["listas"]:
+        fila_por_id = {v: i for i, v in base_str[campo_id].items()}
+        for (id_reg, col), valor in estado["listas"].items():
+            nuevo_df.at[fila_por_id[id_reg], col] = valor
+    distintos = nuevo_df.to_numpy() != base_str[editables].map(str.strip).to_numpy()
+    for i, j in zip(*np.nonzero(distintos)):
+        idx, col = mostrado.index[i], editables[j]
+        antes = _nativo(base.at[idx, col])
+        cambios.append({
+            "id": _nativo(base.at[idx, campo_id]), "campo": col,
+            "antes": "" if antes is None else antes,
+            "despues": _coercionar(antes, nuevo_df.at[idx, col]),
+            "ot_te": base_str.at[idx, "OT-TE"] if "OT-TE" in base_str.columns else "",
+        })
+        filas_tocadas.add(idx)
 
-    if not cambios:
-        return
+    if cambios:
+        pendientes_todos[clave] = cambios
+    else:
+        pendientes_todos.pop(clave, None)
 
-    # ── Validaciones ─────────────────────────────────────────────────────────
-    for idx in filas_tocadas:
-        fila = editado.loc[idx]
-        for c_dep, c_mun in _PARES_DEP_MUN:
-            if c_dep in fila and c_mun in fila:
-                dep, mun = str(fila[c_dep] or ""), str(fila[c_mun] or "")
-                if dep and mun and dep in _MUNICIPIOS and mun not in _MUNICIPIOS[dep]:
-                    errores.append(f"{campo_id} {df_str.at[idx, campo_id]}: el municipio '{mun}' "
-                                   f"no pertenece a '{dep}'.")
-    if es_casos:
-        ot_finales = editado["OT-TE"].astype(str).str.strip()
-        for c in cambios:
-            if c["campo"] == "OT-TE":
-                if not str(c["despues"]):
-                    errores.append(f"ID_Caso {c['id']}: el OT-TE no puede quedar vacío.")
-                elif (ot_finales == str(c["despues"])).sum() > 1:
-                    errores.append(f"ID_Caso {c['id']}: el OT-TE '{c['despues']}' ya está en uso.")
+    with revision:
+        # ── Avisos sobre la foto de datos ────────────────────────────────────
+        if cambio_filtro and cambios:
+            st.info("El filtro se aplicará a la tabla cuando guarde o descarte los cambios pendientes.")
+        elif cambio_filtro or not fresco.map(_texto).equals(base_str):
+            c1, c2 = st.columns([3, 1])
+            c1.caption("🔄 Hay datos más recientes: otro usuario guardó algo, o una fila ya no cumple "
+                       "el filtro. Sus cambios sin guardar se conservan al actualizar.")
+            if c2.button("Actualizar tabla", key=f"act_{tipo}_{etiqueta}", use_container_width=True):
+                estado["forzar"] = True
+                st.rerun()
+        if not cambios:
+            st.caption(f"✅ No tiene cambios sin guardar en {etiqueta}.")
+            return
 
-    # ── Revisión y confirmación ──────────────────────────────────────────────
-    with st.container(border=True):
-        st.warning(f"⚠️ Hay **{len(cambios)} cambio(s) sin guardar** en {etiqueta}. Revíselos:")
-        st.dataframe(pd.DataFrame([{
-            campo_id: str(c["id"]), "OT-TE": c["ot_te"], "Campo": c["campo"],
-            "Valor anterior": _texto(c["antes"]), "Valor nuevo": _texto(c["despues"]),
-        } for c in cambios]), use_container_width=True, hide_index=True)
+        # ── Validaciones ─────────────────────────────────────────────────────
+        for idx in sorted(filas_tocadas):
+            fila = nuevo_df.loc[idx]
+            for c_dep, c_mun in _PARES_DEP_MUN:
+                if c_dep in fila and c_mun in fila:
+                    dep, mun = fila[c_dep], fila[c_mun]
+                    if dep and mun and dep in _MUNICIPIOS and mun not in _MUNICIPIOS[dep]:
+                        errores.append(f"{campo_id} {base_str.at[idx, campo_id]}: el municipio '{mun}' "
+                                       f"no pertenece a '{dep}'.")
+        if es_casos:
+            for c in cambios:
+                if c["campo"] == "OT-TE":
+                    if not str(c["despues"]):
+                        errores.append(f"ID_Caso {c['id']}: el OT-TE no puede quedar vacío.")
+                    elif (nuevo_df["OT-TE"] == str(c["despues"])).sum() > 1:
+                        errores.append(f"ID_Caso {c['id']}: el OT-TE '{c['despues']}' ya está en uso.")
 
-        if errores:
-            st.error("❌ Corrija lo siguiente antes de guardar:")
-            for e in errores:
-                st.write(f"• {e}")
+        # ── Revisión y confirmación ──────────────────────────────────────────
+        intento = f"{tipo}_{etiqueta}_{estado['version']}_{estado.get('guardados', 0)}"
+        with st.container(border=True):
+            st.warning(f"⚠️ Hay **{len(cambios)} cambio(s) sin guardar** en {etiqueta}. Revíselos:")
+            st.dataframe(pd.DataFrame([{
+                campo_id: str(c["id"]), "OT-TE": c["ot_te"], "Campo": c["campo"],
+                "Valor anterior": _texto(c["antes"]), "Valor nuevo": _texto(c["despues"]),
+            } for c in cambios]), use_container_width=True, hide_index=True)
 
-        confirmo = st.checkbox("Confirmo que revisé los cambios y deseo guardarlos",
-                               key=f"conf_{tipo}_{etiqueta}_{version}")
-        b1, b2 = st.columns(2)
-        guardar = b1.button("💾 Guardar cambios", type="primary", use_container_width=True,
-                            disabled=bool(errores) or not confirmo,
-                            key=f"guardar_{tipo}_{etiqueta}_{version}")
-        descartar = b2.button("↩️ Descartar cambios", use_container_width=True,
-                              key=f"descartar_{tipo}_{etiqueta}_{version}")
+            if errores:
+                st.error("❌ Corrija lo siguiente antes de guardar:")
+                for e in errores:
+                    st.write(f"• {e}")
+
+            confirmo = st.checkbox("Confirmo que revisé los cambios y deseo guardarlos",
+                                   key=f"conf_{intento}")
+            b1, b2 = st.columns(2)
+            guardar = b1.button("💾 Guardar cambios", type="primary", use_container_width=True,
+                                disabled=bool(errores) or not confirmo, key=f"guardar_{intento}")
+            descartar = b2.button("↩️ Descartar cambios", use_container_width=True,
+                                  key=f"descartar_{intento}")
 
     if descartar:
-        st.session_state[ver_key] = version + 1
+        pendientes_todos.pop(clave, None)
+        estado["forzar"] = True
         st.rerun()
 
     if guardar:
         res = aplicar_cambios(proxy, cambios, st.session_state.username, tipo,
                               proxies_hijos=proxies_hijos if es_casos else None)
-        if res["ok"]:
-            _flash("success", f"✅ {res['ok']} cambio(s) guardado(s) en {etiqueta}.")
-        for c in res["conflictos"]:
-            _flash("warning", f"⚠️ {c}")
-        for e in res["errores"]:
-            _flash("error", f"❌ {e}")
-        st.session_state[ver_key] = version + 1
+        # Lo guardado pasa a ser el valor base; la tabla no se vuelve a crear
+        fila_de = {_texto(v): i for i, v in base[campo_id].items()}
+        for c in res["aplicados"]:
+            base.at[fila_de[_texto(c["id"])], c["campo"]] = c["despues"]
+        estado["guardados"] = estado.get("guardados", 0) + 1
+        sin_guardar = [c for c in cambios if c not in res["aplicados"]]
+        if sin_guardar:
+            pendientes_todos[clave] = sin_guardar
+            estado["forzar"] = True     # traer el valor actual de la base
+        else:
+            pendientes_todos.pop(clave, None)
+        if any(c["campo"] in con_lista for c in res["aplicados"]):
+            estado["forzar"] = True     # la tabla debe mostrar el checklist guardado
+        if any(c["campo"] == "OT-TE" for c in res["aplicados"]):
+            _refrescar_tablas()         # el OT-TE también cambió en las demás tablas
+            estado["rev"] = st.session_state["_rev_tablas"]
+
+        hechos = [f"{c['ot_te']} · {c['campo']}: {_texto(c['antes']) or 'vacío'} → "
+                  f"{_texto(c['despues']) or 'vacío'}" for c in res["aplicados"]]
+        n = res["ok"]
+        if res["conflictos"] or res["errores"]:
+            notificar("error", f"Se guardaron {n} de {len(cambios)} cambios",
+                      [f"NO se guardó: {m}" for m in res["conflictos"] + res["errores"]] + hechos)
+        else:
+            notificar("success", "1 cambio guardado" if n == 1 else f"{n} cambios guardados", hechos)
         st.rerun()
 
 
@@ -365,7 +638,7 @@ def panel_eliminacion(tipo: str, proxy_casos, proxies_hijos: list, df_casos: pd.
         st.info("📭 No hay casos para eliminar.")
     else:
         ots = sorted(df_casos["OT-TE"].astype(str).unique().tolist())
-        ot_sel = st.selectbox("Caso a eliminar", ["Seleccione..."] + ots, key=f"elim_sel_{tipo}")
+        ot_sel = selector_estable("Caso a eliminar", ["Seleccione..."] + ots, key=f"elim_sel_{tipo}", conservar=False)
         if ot_sel != "Seleccione...":
             fila = df_casos[df_casos["OT-TE"].astype(str) == ot_sel].iloc[0]
             id_caso = _nativo(fila.get("ID_Caso"))
@@ -401,7 +674,8 @@ def panel_eliminacion(tipo: str, proxy_casos, proxies_hijos: list, df_casos: pd.
                         ok, msg = mover_caso_a_papelera(
                             proxy_casos, proxies_hijos, ot_sel,
                             st.session_state.username, tipo, motivo.strip())
-                        _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
+                        _avisar(ok, "Caso eliminado", msg)
+                        _refrescar_tablas()
                         st.session_state.pop(f"elim_sel_{tipo}", None)
                         st.rerun()
 
@@ -432,7 +706,8 @@ def panel_eliminacion(tipo: str, proxy_casos, proxies_hijos: list, df_casos: pd.
                 if st.button("♻️ Restaurar registro" if es_registro else "♻️ Restaurar caso",
                              key=f"rest_{pid}", use_container_width=True):
                     ok, msg = restaurar_de_papelera(db, pid, st.session_state.username)
-                    _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
+                    _avisar(ok, "Restaurado", msg)
+                    _refrescar_tablas()
                     st.rerun()
             with c2:
                 purgar = st.toggle("🔥 Eliminar definitivamente", key=f"purga_tg_{pid}")
@@ -450,7 +725,8 @@ def panel_eliminacion(tipo: str, proxy_casos, proxies_hijos: list, df_casos: pd.
                                 st.error(msg)
                             else:
                                 ok, msg = purgar_de_papelera(db, pid, st.session_state.username)
-                                _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
+                                _avisar(ok, "Eliminado definitivamente", msg)
+                                _refrescar_tablas()
                                 st.rerun()
 
     # ── Historial ────────────────────────────────────────────────────────────
@@ -485,7 +761,7 @@ _OBLIGATORIOS = {
     "ID_Otra_Org": ["Tipo Org"],
 }
 _CAMPOS_AUTOMATICOS = {"ID_Caso", "OT-TE", "ID_Perfil_Actual", "Analista", "Usuario Analista", "Timestamp"}
-_CAMPOS_LARGOS = {"Descripcion", "Criterios Verificacion"}
+_CAMPOS_LARGOS = {"Descripcion"}
 _PREFIJOS_NUMERICOS = ("Ambito ", "Col ", "Num ")
 _SIN_DATO = "— Sin dato —"
 _RE_FECHA_HECHO = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
@@ -502,10 +778,12 @@ def _es_numerica(campo: str, existentes: list) -> bool:
     return campo.startswith(_PREFIJOS_NUMERICOS)
 
 
-def _widget_campo(campo: str, valores: dict, existentes: list, k):
+def _widget_campo(campo: str, valores: dict, existentes: list, k, tipo: str):
     """Dibuja el control adecuado para un campo y devuelve su valor."""
-    cat = _catalogo(campo)
-    multiple = any(" | " in str(v) for v in existentes)
+    if _campo_lista(campo, tipo):
+        st.markdown(f"**{campo}**")
+        return _checklist(campo, tipo, "", "", k)
+    cat = _catalogo(campo, tipo)
 
     # Municipio dependiente del departamento elegido en el mismo formulario
     for c_dep, c_mun in _PARES_DEP_MUN:
@@ -518,8 +796,6 @@ def _widget_campo(campo: str, valores: dict, existentes: list, k):
         return st.text_input(campo, placeholder="AAAA, AAAA-MM o AAAA-MM-DD", key=k(campo)).strip()
     if cat is not None:
         opciones = [o for o in cat if isinstance(o, str) and o and o != "Seleccione..."]
-        if multiple:
-            return " | ".join(st.multiselect(campo, opciones, key=k(campo)))
         valor = st.selectbox(campo, [_SIN_DATO] + opciones, key=k(campo))
         return "" if valor == _SIN_DATO else valor
     if _es_numerica(campo, existentes):
@@ -543,7 +819,7 @@ def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
         if not ots:
             st.info("No hay casos registrados.")
             return
-        ot = st.selectbox("OT-TE del caso *", ["Seleccione..."] + ots, key=k("ot"))
+        ot = selector_estable("OT-TE del caso *", ["Seleccione..."] + ots, key=k("ot"), conservar=False)
         if ot == "Seleccione...":
             st.caption("Seleccione la OT a la que le falta información.")
             return
@@ -574,11 +850,11 @@ def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
         cols = st.columns(2)
         for i, campo in enumerate(campos):
             existentes = df_ex[campo].tolist() if campo in df_ex.columns else []
-            if campo in _CAMPOS_LARGOS:
-                valores[campo] = _widget_campo(campo, valores, existentes, k)
+            if campo in _CAMPOS_LARGOS or _campo_lista(campo, tipo):
+                valores[campo] = _widget_campo(campo, valores, existentes, k, tipo)
             else:
                 with cols[i % 2]:
-                    valores[campo] = _widget_campo(campo, valores, existentes, k)
+                    valores[campo] = _widget_campo(campo, valores, existentes, k, tipo)
 
         # ── Validaciones ────────────────────────────────────────────────────
         errores = []
@@ -608,7 +884,8 @@ def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
             if id_pa is not None:
                 valores["ID_Perfil_Actual"] = id_pa
             ok, msg = agregar_registro(proxy, valores, st.session_state.get("username", ""), tipo)
-            _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
+            _avisar(ok, "Registro añadido", msg)
+            _refrescar_tablas()
             if ok:
                 st.session_state[f"{clave}_v"] = version + 1
             st.rerun()
@@ -644,7 +921,7 @@ def formulario_eliminar_registro(proxy, tipo: str, etiqueta: str, proxies_hijos:
             return
         filas = df_raw.to_dict("records")
         opciones = {_resumen_registro(f, campo_id): f for f in filas}
-        sel = st.selectbox("Registro a eliminar", ["Seleccione..."] + list(opciones), key=k("sel"))
+        sel = selector_estable("Registro a eliminar", ["Seleccione..."] + list(opciones), key=k("sel"), conservar=False)
         if sel == "Seleccione...":
             st.caption("Solo se elimina el registro elegido; el caso y sus demás registros no cambian.")
             return
@@ -682,10 +959,9 @@ def formulario_eliminar_registro(proxy, tipo: str, etiqueta: str, proxies_hijos:
                     ok, msg = mover_registro_a_papelera(
                         proxy, id_reg, dependientes, _proxy_casos(tipo, db).nombre,
                         st.session_state.get("username", ""), tipo, motivo.strip())
-                    _flash("success" if ok else "error", ("✅ " if ok else "❌ ") + msg)
+                    _avisar(ok, "Registro eliminado", msg)
+                    _refrescar_tablas()
                     st.session_state[f"{clave}_v"] = version + 1
-                    st.session_state[f"edv_{tipo}_{etiqueta}"] = \
-                        st.session_state.get(f"edv_{tipo}_{etiqueta}", 0) + 1
                     st.rerun()
 
 
