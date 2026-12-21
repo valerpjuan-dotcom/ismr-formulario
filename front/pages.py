@@ -44,7 +44,10 @@ from data.mongo.usuarios_repo import actualizar_password, crear_usuario, listar_
 from data.mongo.casos_repo import conectar_sheet_casos, guardar_borrador, cargar_borrador, eliminar_borrador
 from service.auth_service import verificar_credenciales, logout
 from front.styles import inyectar_css_selector
-from front.edicion import tabla_editable, panel_eliminacion, selector_estable, preparar_modo_edicion
+from front.edicion import (
+    tabla_editable, panel_eliminacion, selector_estable, valor_selector, recordar,
+    interruptor_edicion, conservar_formularios, formularios_listos, leer_tabla, ErrorLectura,
+)
 from front.notificaciones import notificar
 from data.mongo.admin_repo import registrar_auditoria
 
@@ -4362,192 +4365,175 @@ def formulario_casos(tipo="individual"):
     st.caption(f"🔒 Los datos se guardan en la hoja '{nombre_hoja_casos}' de Google Sheets")
 
 
+# Secciones de Ver Datos. Cada una: nombre visible, posición en conectar_sheet_casos(),
+# etiqueta interna, textos de los contadores, filtro (texto, columna, clave), hoja del
+# reporte y mensaje cuando no hay datos.
+_SECCIONES = [
+    ("⚠️ Hechos de Riesgo", 1, "Hechos", "Total Hechos", ("Casos con hechos", "ID_Caso"),
+     ("Filtrar por Tipo", "Tipo de Hecho", "tipo_hecho"), "Hechos de Riesgo", "hechos de riesgo registrados"),
+    ("🧑‍🤝‍🧑 Perfil Antiguo", 2, "Perfil Antiguo", "Total Perfiles", ("Casos con perfiles", "ID_Caso"),
+     None, "Perfiles", "perfiles registrados"),
+    ("📁 Antecedentes", 3, "Antecedentes", "Total Antecedentes", ("Casos con antecedentes", "ID_Caso"),
+     None, "Antecedentes", "antecedentes registrados"),
+    ("🎯 Perfil Actual", 4, "Perfil Actual", "Total Perfiles Actuales", ("Casos con perfil actual", "ID_Caso"),
+     None, "Perfiles Actuales", "perfiles actuales registrados"),
+    ("🚗 Desplazamientos", 5, "Desplazamientos", "Total Desplazamientos", ("Casos con desplazamiento", "ID_Caso"),
+     ("Filtrar por Motivo", "Motivo Desplazamiento", "motivo_desp"), "Desplazamientos", "desplazamientos registrados"),
+    ("✅ Verificaciones", 6, "Verificaciones", "Total Verificaciones", ("Casos con verificación", "ID_Caso"),
+     ("Filtrar por Fuente", "Fuente Verificacion", "fuente_ver"), "Verificaciones", "verificaciones registradas"),
+    ("🏛️ Instancias Comunes", 7, "Instancias Comunes", "Total Instancias", ("Perfiles con instancias", "ID_Perfil_Actual"),
+     ("Filtrar por Instancia", "Instancias Partido", "inst_f"), "Instancias Comunes", "registros de instancias en Partido Comunes"),
+    ("🤝 Otras Orgs", 8, "Otras Orgs", "Total Organizaciones", ("Perfiles con org.", "ID_Perfil_Actual"),
+     ("Filtrar por Tipo", "Tipo Org", "tipo_org_f"), "Otras Orgs", "registros de otras organizaciones"),
+]
+_SEC_CASOS, _SEC_ELIMINAR = "📋 Casos", "🗑️ Eliminar / Papelera"
+_FILTROS_CASOS = [("Departamento", "Departamento", "depto"), ("Nivel de Riesgo", "Nivel de Riesgo", "riesgo"),
+                  ("Analista", "Analista", "analista")]
+
+_CSS_VER_DATOS = """<style>
+div[role="radiogroup"][aria-label="Tipo de caso"],div[role="radiogroup"][aria-label="Sección"]{gap:6px 8px;flex-wrap:wrap}
+div[role="radiogroup"][aria-label="Tipo de caso"]>label,div[role="radiogroup"][aria-label="Sección"]>label{
+ margin:0;padding:6px 14px;border:1px solid #44445a;border-radius:10px;cursor:pointer}
+div[role="radiogroup"][aria-label="Tipo de caso"]>label>div:first-child,
+div[role="radiogroup"][aria-label="Sección"]>label>div:first-child{display:none}
+div[role="radiogroup"][aria-label="Tipo de caso"]>label>div:last-child,
+div[role="radiogroup"][aria-label="Sección"]>label>div:last-child{padding-left:0}
+div[role="radiogroup"][aria-label="Tipo de caso"]>label:hover,
+div[role="radiogroup"][aria-label="Sección"]>label:hover{border-color:#ff4b4b}
+div[role="radiogroup"][aria-label="Tipo de caso"]>label:has(input:checked),
+div[role="radiogroup"][aria-label="Sección"]>label:has(input:checked){background:#ff4b4b26;border-color:#ff4b4b}
+div[role="radiogroup"][aria-label="Tipo de caso"]>label:has(input:focus-visible),
+div[role="radiogroup"][aria-label="Sección"]>label:has(input:focus-visible){outline:2px solid #fff}
+/* No oscurecer la pantalla mientras se registra cada casilla */
+[data-stale="true"]{opacity:1!important;transition:none!important}
+</style>"""
+
+
+def _navegar(etiqueta: str, opciones: list, key: str) -> str:
+    """Selector de sección. A diferencia de st.tabs, la sección abierta la recuerda
+    el servidor: ninguna actualización de la página puede cambiarla."""
+    return st.radio(etiqueta, opciones, horizontal=True, label_visibility="collapsed",
+                    **recordar(key, opciones[0]))
+
+
+def _filtrar(df: pd.DataFrame, filtros: list, tipo: str) -> pd.DataFrame:
+    """Aplica los filtros elegidos en pantalla ([(texto, columna, clave)])."""
+    for _, columna, clave in filtros:
+        valor = valor_selector(f"{clave}_{tipo}") or "Todos"
+        if valor != "Todos" and columna in df.columns:
+            df = df[df[columna] == valor]
+    return df.copy()
+
+
+def _selector_filtro(df: pd.DataFrame, filtro: tuple, tipo: str) -> str:
+    texto, columna, clave = filtro
+    valores = sorted(df[columna].dropna().unique().tolist(), key=str) if columna in df.columns else []
+    return selector_estable(texto, ["Todos"] + valores, key=f"{clave}_{tipo}")
+
+
+def _reporte_excel(tipo: str, hojas: list):
+    """El reporte completo lee todas las tablas, por eso solo se arma al pedirlo."""
+    import io, re as _re
+    clave = f"_reporte_{tipo}"
+    if st.button("📥 Preparar reporte completo (.xlsx)", key=f"prep_xlsx_{tipo}", use_container_width=True):
+        _ctrl = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")   # caracteres ilegales en Excel
+        partes = [("Casos", 0, _FILTROS_CASOS)] + [
+            (hoja, pos, [filtro] if etiqueta == "Hechos" else [])
+            for _, pos, etiqueta, _, _, filtro, hoja, _ in _SECCIONES]
+        try:
+            with st.spinner("Preparando el reporte…"):
+                buffer = io.BytesIO()
+                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                    for nombre, pos, filtros in partes:
+                        df = _filtrar(leer_tabla(hojas[pos], fresca=True), filtros, tipo)
+                        df.map(lambda v: _ctrl.sub("", v) if isinstance(v, str) else v).to_excel(
+                            writer, sheet_name=nombre, index=False)
+            ahora = datetime.now(tz=_BOGOTA)
+            st.session_state[clave] = (f"ISMR_{tipo}_{ahora.strftime('%Y%m%d_%H%M')}.xlsx",
+                                       buffer.getvalue(), ahora.strftime("%H:%M"))
+        except ErrorLectura as e:
+            st.session_state.pop(clave, None)
+            st.error(f"No se pudo preparar el reporte: {e}")
+    if clave in st.session_state:
+        nombre, contenido, hora = st.session_state[clave]
+        st.download_button(
+            label=f"⬇️ Descargar reporte de las {hora}", data=contenido, file_name=nombre,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dl_xlsx_{tipo}", use_container_width=True, type="primary")
+
+
 def panel_visualizacion():
     if not st.session_state.get("es_admin"):
         st.error("⛔ Acceso restringido a administradores."); return
-    import io
+    st.markdown(_CSS_VER_DATOS, unsafe_allow_html=True)
     st.title("📊 Casos Registrados"); st.markdown("---")
-    tab_ind, tab_col = st.tabs(["👤 Individual", "👥 Colectivo"])
-    for tab, tipo in [(tab_ind, "individual"), (tab_col, "colectivo")]:
-        with tab:
-            (hoja_casos, hoja_hechos, hoja_perfiles, hoja_antecedentes_v,
-             hoja_perfiles_actuales_v, hoja_desplazamientos_v, hoja_verificaciones_v,
-             hoja_instancias_comunes_v, hoja_otras_orgs_v, sheet_url) = conectar_sheet_casos(tipo)
-            if hoja_casos is None: st.error(f"No se pudo conectar a la hoja {tipo}"); continue
 
-            _hijos = [hoja_hechos, hoja_perfiles, hoja_antecedentes_v, hoja_perfiles_actuales_v,
-                      hoja_desplazamientos_v, hoja_verificaciones_v, hoja_instancias_comunes_v,
-                      hoja_otras_orgs_v]
-            preparar_modo_edicion(tipo)
-            modo_edicion = st.toggle("✏️ Modo edición", key=f"modo_edicion_{tipo}",
-                                     help="Permite modificar las casillas. Cada cambio se revisa y confirma antes de guardarse.")
+    tipo = {"👤 Individual": "individual", "👥 Colectivo": "colectivo"}[
+        _navegar("Tipo de caso", ["👤 Individual", "👥 Colectivo"], "nav_tipo")]
+    modo_edicion = interruptor_edicion(tipo)
+    seccion = _navegar("Sección", [_SEC_CASOS] + [s[0] for s in _SECCIONES] + [_SEC_ELIMINAR], f"nav_seccion_{tipo}")
+    datos_seccion = next((s for s in _SECCIONES if s[0] == seccion), None)
+    conservar_formularios(tipo, datos_seccion[2] if datos_seccion else seccion)
 
-            def _tabla(df_mostrar, proxy, etiqueta, filtro=None, _tipo=tipo, _modo=modo_edicion, _hijos=_hijos):
-                if _modo:
-                    tabla_editable(df_mostrar, proxy, _tipo, etiqueta, proxies_hijos=_hijos, filtro=filtro)
-                else:
-                    st.dataframe(df_mostrar, use_container_width=True, hide_index=True)
+    # La conexión se conserva durante la sesión: así un corte momentáneo no quita la
+    # tabla de la pantalla (y con ella lo que se estaba escribiendo).
+    hojas = st.session_state.get(f"_hojas_{tipo}")
+    if hojas is None:
+        *hojas, _ = conectar_sheet_casos(tipo)
+        if hojas[0] is not None:
+            st.session_state[f"_hojas_{tipo}"] = hojas
+    if hojas[0] is None:
+        st.error("No se pudo conectar a la base. Sus cambios sin guardar se conservan; intente de nuevo en unos segundos.")
+        st.button("🔄 Reintentar"); return
 
-            sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10 = st.tabs(["📋 Casos", "⚠️ Hechos de Riesgo", "🧑‍🤝‍🧑 Perfil Antiguo", "📁 Antecedentes", "🎯 Perfil Actual", "🚗 Desplazamientos", "✅ Verificaciones", "🏛️ Instancias Comunes", "🤝 Otras Orgs", "🗑️ Eliminar / Papelera"])
+    try:
+        # Solo se lee la tabla que se está viendo
+        df = leer_tabla(hojas[datos_seccion[1] if datos_seccion else 0])
+    except ErrorLectura as e:
+        st.error(f"No se pudo leer la base. Sus cambios sin guardar se conservan; intente de nuevo en unos segundos. ({e})")
+        st.button("🔄 Reintentar"); return
 
-            try: datos   = hoja_casos.get_all_records()
-            except: datos = []
-            try: datos_h = hoja_hechos.get_all_records()
-            except: datos_h = []
-            try: datos_p = hoja_perfiles.get_all_records()
-            except: datos_p = []
-            try: datos_a = hoja_antecedentes_v.get_all_records()
-            except: datos_a = []
-            try: datos_pa = hoja_perfiles_actuales_v.get_all_records()
-            except: datos_pa = []
-            try: datos_d = hoja_desplazamientos_v.get_all_records()
-            except: datos_d = []
-            try: datos_ver = hoja_verificaciones_v.get_all_records()
-            except: datos_ver = []
-            try: datos_ic  = hoja_instancias_comunes_v.get_all_records()
-            except: datos_ic = []
-            try: datos_oo  = hoja_otras_orgs_v.get_all_records()
-            except: datos_oo = []
+    def _tabla(df_f, proxy, etiqueta, filtro=None):
+        if modo_edicion:
+            tabla_editable(df_f, proxy, tipo, etiqueta, proxies_hijos=hojas[1:], filtro=filtro, df_total=df)
+        else:
+            st.dataframe(df_f, use_container_width=True, hide_index=True)
 
-            df     = pd.DataFrame(datos)     if datos     else pd.DataFrame()
-            df_h   = pd.DataFrame(datos_h)   if datos_h   else pd.DataFrame()
-            df_p   = pd.DataFrame(datos_p)   if datos_p   else pd.DataFrame()
-            df_a   = pd.DataFrame(datos_a)   if datos_a   else pd.DataFrame()
-            df_pa  = pd.DataFrame(datos_pa)  if datos_pa  else pd.DataFrame()
-            df_d   = pd.DataFrame(datos_d)   if datos_d   else pd.DataFrame()
-            df_ver = pd.DataFrame(datos_ver) if datos_ver else pd.DataFrame()
-            df_ic  = pd.DataFrame(datos_ic)  if datos_ic  else pd.DataFrame()
-            df_oo  = pd.DataFrame(datos_oo)  if datos_oo  else pd.DataFrame()
+    if seccion == _SEC_ELIMINAR:
+        panel_eliminacion(tipo, hojas[0], hojas[1:], df)
 
-            with sub1:
-                if not df.empty:
-                    c1,c2,c3,c4 = st.columns(4)
-                    c1.metric("Total Casos",   len(df))
-                    c2.metric("Departamentos", df["Departamento"].nunique() if "Departamento" in df.columns else 0)
-                    c3.metric("Municipios",    df["Municipio"].nunique()    if "Municipio"    in df.columns else 0)
-                    c4.metric("Riesgo Alto",   df["Nivel de Riesgo"].isin(["EXTREMO","EXTRAORDINARIO"]).sum() if "Nivel de Riesgo" in df.columns else 0)
-                    col1,col2,col3 = st.columns(3)
-                    with col1: depto      = selector_estable("Departamento",    ["Todos"]+sorted(df["Departamento"].unique().tolist())   if "Departamento"  in df.columns else ["Todos"], key=f"depto_{tipo}")
-                    with col2: riesgo     = selector_estable("Nivel de Riesgo", ["Todos"]+sorted(df["Nivel de Riesgo"].unique().tolist()) if "Nivel de Riesgo" in df.columns else ["Todos"], key=f"riesgo_{tipo}")
-                    with col3: analista_f = selector_estable("Analista",        ["Todos"]+sorted(df["Analista"].unique().tolist())       if "Analista"      in df.columns else ["Todos"], key=f"analista_{tipo}")
-                    df_f = df.copy()
-                    if depto      != "Todos" and "Departamento"    in df.columns: df_f = df_f[df_f["Departamento"]    == depto]
-                    if riesgo     != "Todos" and "Nivel de Riesgo" in df.columns: df_f = df_f[df_f["Nivel de Riesgo"] == riesgo]
-                    if analista_f != "Todos" and "Analista"        in df.columns: df_f = df_f[df_f["Analista"]        == analista_f]
-                    st.subheader(f"📋 Resultados ({len(df_f)} casos)")
-                    _tabla(df_f, hoja_casos, "Casos", filtro=(depto, riesgo, analista_f))
-                else: st.info(f"📭 No hay casos {tipo}s registrados")
+    elif seccion == _SEC_CASOS:
+        if df.empty:
+            st.info(f"📭 No hay casos {tipo}s registrados")
+        else:
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Total Casos",   len(df))
+            c2.metric("Departamentos", df["Departamento"].nunique() if "Departamento" in df.columns else 0)
+            c3.metric("Municipios",    df["Municipio"].nunique()    if "Municipio"    in df.columns else 0)
+            c4.metric("Riesgo Alto",   df["Nivel de Riesgo"].isin(["EXTREMO", "EXTRAORDINARIO"]).sum() if "Nivel de Riesgo" in df.columns else 0)
+            elegidos = []
+            for col, filtro in zip(st.columns(3), _FILTROS_CASOS):
+                with col: elegidos.append(_selector_filtro(df, filtro, tipo))
+            df_f = _filtrar(df, _FILTROS_CASOS, tipo)
+            st.subheader(f"📋 Resultados ({len(df_f)} casos)")
+            _tabla(df_f, hojas[0], "Casos", filtro=tuple(elegidos))
 
-            with sub2:
-                if not df_h.empty:
-                    c1,c2,c3 = st.columns(3)
-                    c1.metric("Total Hechos",    len(df_h))
-                    c2.metric("Tipos distintos",  df_h["Tipo de Hecho"].nunique() if "Tipo de Hecho" in df_h.columns else 0)
-                    c3.metric("Casos con hechos", df_h["ID_Caso"].nunique()       if "ID_Caso"       in df_h.columns else 0)
-                    tipo_f = selector_estable("Filtrar por Tipo", ["Todos"]+sorted(df_h["Tipo de Hecho"].unique().tolist()) if "Tipo de Hecho" in df_h.columns else ["Todos"], key=f"tipo_hecho_{tipo}")
-                    df_hf = df_h[df_h["Tipo de Hecho"] == tipo_f].copy() if tipo_f != "Todos" else df_h.copy()
-                    _tabla(df_hf, hoja_hechos, "Hechos", filtro=tipo_f)
-                else: st.info("📭 No hay hechos de riesgo registrados")
+    else:
+        _, pos, etiqueta, txt_total, (txt_casos, col_casos), filtro, _, vacio = datos_seccion
+        if df.empty:
+            st.info(f"📭 No hay {vacio}")
+        else:
+            cols = st.columns(3)
+            cols[0].metric(txt_total, len(df))
+            cols[1].metric(txt_casos, df[col_casos].nunique() if col_casos in df.columns else 0)
+            if etiqueta == "Hechos":
+                cols[2].metric("Tipos distintos", df["Tipo de Hecho"].nunique() if "Tipo de Hecho" in df.columns else 0)
+            elegido = _selector_filtro(df, filtro, tipo) if filtro else None
+            _tabla(_filtrar(df, [filtro], tipo) if filtro else df, hojas[pos], etiqueta, filtro=elegido)
 
-            with sub3:
-                if not df_p.empty:
-                    c1,c2,c3 = st.columns(3)
-                    c1.metric("Total Perfiles",    len(df_p))
-                    c2.metric("Casos con perfiles", df_p["ID_Caso"].nunique() if "ID_Caso" in df_p.columns else 0)
-                    _tabla(df_p, hoja_perfiles, "Perfil Antiguo")
-                else: st.info("📭 No hay perfiles registrados")
-
-            with sub4:
-                if not df_a.empty:
-                    c1,c2 = st.columns(2)
-                    c1.metric("Total Antecedentes",    len(df_a))
-                    c2.metric("Casos con antecedentes", df_a["ID_Caso"].nunique() if "ID_Caso" in df_a.columns else 0)
-                    _tabla(df_a, hoja_antecedentes_v, "Antecedentes")
-                else: st.info("📭 No hay antecedentes registrados")
-
-            with sub5:
-                if not df_pa.empty:
-                    c1, c2 = st.columns(2)
-                    c1.metric("Total Perfiles Actuales", len(df_pa))
-                    c2.metric("Casos con perfil actual", df_pa["ID_Caso"].nunique() if "ID_Caso" in df_pa.columns else 0)
-                    _tabla(df_pa, hoja_perfiles_actuales_v, "Perfil Actual")
-                else: st.info("📭 No hay perfiles actuales registrados")
-
-            with sub6:
-                if not df_d.empty:
-                    c1, c2 = st.columns(2)
-                    c1.metric("Total Desplazamientos", len(df_d))
-                    c2.metric("Casos con desplazamiento", df_d["ID_Caso"].nunique() if "ID_Caso" in df_d.columns else 0)
-                    motivo_f = selector_estable("Filtrar por Motivo", ["Todos"] + sorted(df_d["Motivo Desplazamiento"].unique().tolist()) if "Motivo Desplazamiento" in df_d.columns else ["Todos"], key=f"motivo_desp_{tipo}")
-                    df_df = df_d[df_d["Motivo Desplazamiento"] == motivo_f].copy() if motivo_f != "Todos" else df_d.copy()
-                    _tabla(df_df, hoja_desplazamientos_v, "Desplazamientos", filtro=motivo_f)
-                else: st.info("📭 No hay desplazamientos registrados")
-
-            with sub7:
-                if not df_ver.empty:
-                    c1, c2 = st.columns(2)
-                    c1.metric("Total Verificaciones", len(df_ver))
-                    c2.metric("Casos con verificación", df_ver["ID_Caso"].nunique() if "ID_Caso" in df_ver.columns else 0)
-                    fuente_f = selector_estable("Filtrar por Fuente", ["Todos"] + sorted(df_ver["Fuente Verificacion"].unique().tolist()) if "Fuente Verificacion" in df_ver.columns else ["Todos"], key=f"fuente_ver_{tipo}")
-                    df_verf = df_ver[df_ver["Fuente Verificacion"] == fuente_f].copy() if fuente_f != "Todos" else df_ver.copy()
-                    _tabla(df_verf, hoja_verificaciones_v, "Verificaciones", filtro=fuente_f)
-                else: st.info("📭 No hay verificaciones registradas")
-
-            with sub8:
-                if not df_ic.empty:
-                    c1, c2 = st.columns(2)
-                    c1.metric("Total Instancias", len(df_ic))
-                    c2.metric("Perfiles con instancias", df_ic["ID_Perfil_Actual"].nunique() if "ID_Perfil_Actual" in df_ic.columns else 0)
-                    inst_f = selector_estable("Filtrar por Instancia", ["Todos"] + sorted(df_ic["Instancias Partido"].dropna().unique().tolist()) if "Instancias Partido" in df_ic.columns else ["Todos"], key=f"inst_f_{tipo}")
-                    df_icf = df_ic[df_ic["Instancias Partido"] == inst_f].copy() if inst_f != "Todos" else df_ic.copy()
-                    _tabla(df_icf, hoja_instancias_comunes_v, "Instancias Comunes", filtro=inst_f)
-                else: st.info("📭 No hay registros de instancias en Partido Comunes")
-
-            with sub9:
-                if not df_oo.empty:
-                    c1, c2 = st.columns(2)
-                    c1.metric("Total Organizaciones", len(df_oo))
-                    c2.metric("Perfiles con org.", df_oo["ID_Perfil_Actual"].nunique() if "ID_Perfil_Actual" in df_oo.columns else 0)
-                    tipo_org_f = selector_estable("Filtrar por Tipo", ["Todos"] + sorted(df_oo["Tipo Org"].dropna().unique().tolist()) if "Tipo Org" in df_oo.columns else ["Todos"], key=f"tipo_org_f_{tipo}")
-                    df_oof = df_oo[df_oo["Tipo Org"] == tipo_org_f].copy() if tipo_org_f != "Todos" else df_oo.copy()
-                    _tabla(df_oof, hoja_otras_orgs_v, "Otras Orgs", filtro=tipo_org_f)
-                else: st.info("📭 No hay registros de otras organizaciones")
-
-            with sub10:
-                panel_eliminacion(tipo, hoja_casos, _hijos, df)
-
-
-            st.markdown("---")
-            if not df.empty or not df_h.empty or not df_p.empty or not df_a.empty or not df_pa.empty or not df_d.empty or not df_ver.empty or not df_ic.empty or not df_oo.empty:
-                import re as _re
-                def _limpiar_excel(df_in):
-                    """Elimina caracteres de control ilegales para openpyxl."""
-                    _ctrl = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-                    return df_in.map(
-                        lambda v: _ctrl.sub("", v) if isinstance(v, str) else v
-                    )
-                buffer = io.BytesIO()
-                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-                    _limpiar_excel(df_f   if not df.empty   else df).to_excel(writer, sheet_name="Casos",              index=False)
-                    _limpiar_excel(df_hf  if not df_h.empty else df_h).to_excel(writer, sheet_name="Hechos de Riesgo", index=False)
-                    _limpiar_excel(df_p).to_excel(writer, sheet_name="Perfiles",          index=False)
-                    _limpiar_excel(df_a).to_excel(writer, sheet_name="Antecedentes",      index=False)
-                    _limpiar_excel(df_pa).to_excel(writer, sheet_name="Perfiles Actuales",   index=False)
-                    _limpiar_excel(df_d).to_excel(writer,  sheet_name="Desplazamientos",     index=False)
-                    _limpiar_excel(df_ver).to_excel(writer, sheet_name="Verificaciones",     index=False)
-                    _limpiar_excel(df_ic).to_excel(writer, sheet_name="Instancias Comunes",  index=False)
-                    _limpiar_excel(df_oo).to_excel(writer, sheet_name="Otras Orgs",          index=False)
-                buffer.seek(0)
-                nombre_archivo = f"ISMR_{tipo}_{datetime.now(tz=_BOGOTA).strftime('%Y%m%d_%H%M')}.xlsx"
-                st.download_button(
-                    label="📥 Descargar reporte completo (.xlsx)",
-                    data=buffer,
-                    file_name=nombre_archivo,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key=f"dl_xlsx_{tipo}",
-                    use_container_width=True,
-                    type="primary"
-                )
+    formularios_listos()
+    st.markdown("---")
+    _reporte_excel(tipo, hojas)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
