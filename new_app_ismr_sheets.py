@@ -20,6 +20,7 @@ from front.pages import (
 st.set_page_config(page_title="HIDRA", page_icon="💧", layout="centered")
 
 from front.styles import inyectar_css_selector
+from front.notificaciones import iniciar_capa, cerrar_capa
 inyectar_css_selector()
 
 for key, val in defaults.items():
@@ -52,6 +53,12 @@ def main():
     if st.session_state.debe_cambiar_password:
         pantalla_cambiar_password(); return
 
+    capa = iniciar_capa()      # cartel, campana de notificaciones y aviso de pendientes
+    _pantalla_principal()
+    cerrar_capa(capa)
+
+
+def _pantalla_principal():
     if st.session_state.es_admin:
         st.sidebar.image(_LOGO, width=200)
         st.sidebar.success(f"👤 {st.session_state.nombre_completo}")
