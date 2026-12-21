@@ -1,13 +1,3 @@
-"""
-Capa flotante de HIDRA, visible en todas las pantallas:
-  - Cartel centrado que confirma (o rechaza) cada acción enviada a la base
-  - 🔔 Campana con el historial de lo que ha hecho cada usuario
-  - Aviso fijo mientras existan cambios sin guardar
-
-Todo se dibuja con HTML de posición fija para no mover el resto de la página:
-si se insertaran mensajes encima de las pestañas, Streamlit las reiniciaría y
-el usuario perdería el lugar donde estaba trabajando.
-"""
 import html
 import time
 from datetime import datetime
@@ -23,6 +13,7 @@ _BOGOTA = ZoneInfo("America/Bogota")
 
 _SEG_EXITO = 6        # el cartel de éxito se desvanece solo
 _SEG_ERROR = 120      # el de error permanece hasta cerrarlo
+_COL_VISTAS = "notificaciones_vistas"   # {_id: usuario, hasta: fecha de la última vista}
 _SEG_CACHE = 60       # refresco de la campana si el usuario no hace nada
 _MAX_LINEAS = 6
 _GRAVEDAD = {"success": 0, "warning": 1, "error": 2}
@@ -58,18 +49,22 @@ _CSS = """<style>
 @keyframes hidra-cartel{0%{opacity:0;transform:translate(-50%,-38%)}
  6%{opacity:1;transform:translate(-50%,-50%)}88%{opacity:1;visibility:visible}
  100%{opacity:0;visibility:hidden}}
-.hidra-campana{position:fixed;top:14px;right:26px;z-index:1000000;font-family:'DM Sans',sans-serif}
-.hidra-campana>summary{list-style:none;cursor:pointer;width:44px;height:44px;border-radius:50%;
- display:flex;align-items:center;justify-content:center;font-size:20px;background:#262730;
- border:1px solid #44445a;position:relative}
-.hidra-campana>summary::-webkit-details-marker{display:none}
-.hidra-campana>summary:hover{border-color:#ff4b4b}
-.hidra-campana .globo{position:absolute;top:-5px;right:-6px;min-width:20px;height:20px;padding:0 5px;
- border-radius:10px;background:#d92f2f;color:#fff;font-size:12px;font-weight:600;line-height:20px;
+.element-container:has(.hidra-capa)+.element-container{position:fixed;top:14px;right:26px;
+ width:44px!important;height:44px;z-index:1000000}
+.element-container:has(.hidra-capa)+.element-container *{width:44px!important}
+.element-container:has(.hidra-capa)+.element-container button{height:44px!important;min-height:44px!important;
+ padding:0!important;margin:0!important;border-radius:50%!important;background:#262730!important;
+ border:1px solid #44445a!important;box-shadow:none!important}
+.element-container:has(.hidra-capa)+.element-container button:hover,
+.element-container:has(.hidra-capa)+.element-container button:focus-visible{border-color:#ff4b4b!important}
+.element-container:has(.hidra-capa)+.element-container button p{font-size:20px!important;line-height:1!important;
+ margin:0!important;text-align:center}
+.hidra-globo{position:fixed;top:9px;right:20px;z-index:1000001;pointer-events:none;min-width:20px;height:20px;
+ padding:0 5px;border-radius:10px;background:#d92f2f;color:#fff;font:600 12px/20px 'DM Sans',sans-serif;
  text-align:center;box-sizing:border-box}
-.hidra-campana .panel{position:absolute;right:0;top:52px;width:min(390px,88vw);max-height:70vh;
+.hidra-campana{position:fixed;top:66px;right:26px;z-index:1000000;width:min(390px,88vw);max-height:70vh;
  overflow:auto;background:#1b1730;border:1px solid #44445a;border-radius:12px;
- box-shadow:0 18px 60px rgba(0,0,0,.6);color:#EDEDF2}
+ box-shadow:0 18px 60px rgba(0,0,0,.6);color:#EDEDF2;font-family:'DM Sans',sans-serif}
 .hidra-campana .cab{padding:14px 16px;border-bottom:1px solid #383850;font-size:16px;font-weight:600}
 .hidra-campana .cab small{display:block;font-weight:400;font-size:12px;color:#B4B4C4;margin-top:4px}
 .hidra-campana .dia{padding:10px 16px 4px;font-size:12px;color:#A9A9BC}
@@ -156,6 +151,9 @@ def _actividad(usuario: str):
         db = _get_client()[st.secrets["mongodb"].get("db_name", "ismr")]
         casos = {t: f"casos_{TAB_NOMBRES[t]['casos'].lower()}" for t in TAB_NOMBRES}
         items = listar_actividad_usuario(db, usuario, casos)
+        doc = db[_COL_VISTAS].find_one({"_id": usuario})
+        if doc:     # pudo verlas desde otro equipo
+            _vistas()[usuario] = max(_vistas().get(usuario, ""), str(doc.get("hasta", "")))
     except Exception:
         items = None
     # Si la base no responde, se reintenta en 10 s y no con cada casilla editada
@@ -164,15 +162,47 @@ def _actividad(usuario: str):
     return items
 
 
+def _vistas() -> dict:
+    """{usuario: fecha de la notificación más reciente que ya vio}"""
+    return st.session_state.setdefault("_notif_vistas", {})
+
+
+def _marcar_vistas(usuario: str, items: list) -> None:
+    ultima = str(items[0].get("fecha", "")) if items else ""
+    if ultima <= _vistas().get(usuario, ""):
+        return
+    _vistas()[usuario] = ultima
+    try:
+        db = _get_client()[st.secrets["mongodb"].get("db_name", "ismr")]
+        db[_COL_VISTAS].update_one({"_id": usuario}, {"$max": {"hasta": ultima}}, upsert=True)
+    except Exception:
+        pass        # al menos queda vista en esta sesión
+
+
+def _alternar_campana() -> None:
+    usuario = st.session_state.get("username")
+    abierta = st.session_state.get("_campana_abierta") == usuario
+    st.session_state["_campana_abierta"] = None if abierta else usuario
+
+
 def _html_campana() -> str:
-    items = _actividad(st.session_state.get("username") or "")
+    usuario = st.session_state.get("username") or ""
+    items = _actividad(usuario)
     hoy = datetime.now(tz=_BOGOTA).strftime("%Y-%m-%d")
+
+    if not usuario or st.session_state.get("_campana_abierta") != usuario:
+        # Cerrada: solo el número de las que no ha visto (la primera vez, las de hoy)
+        hasta = _vistas().get(usuario, hoy)
+        n = sum(str(a.get("fecha", "")) > hasta for a in items or [])
+        return (f'<div class="hidra-globo" role="status" aria-label="{n} notificaciones sin ver">'
+                f'{n if n < 100 else "99+"}</div>') if n else ""
+
+    _marcar_vistas(usuario, items or [])
     if items is None:
-        cuerpo, n_hoy = '<div class="item"><span>No se pudo cargar su historial en este momento.</span></div>', 0
+        cuerpo = '<div class="item"><span>No se pudo cargar su historial en este momento.</span></div>'
     elif not items:
-        cuerpo, n_hoy = '<div class="item"><span>Todavía no tiene acciones registradas.</span></div>', 0
+        cuerpo = '<div class="item"><span>Todavía no tiene acciones registradas.</span></div>'
     else:
-        n_hoy = sum(str(a.get("fecha", "")).startswith(hoy) for a in items)
         partes, dia_ant = [], None
         for a in items:
             dia, _, hora = str(a.get("fecha", "")).partition(" ")
@@ -183,11 +213,9 @@ def _html_campana() -> str:
             partes.append(f'<div class="item"><span>{icono}</span><span>{_describir(a)}'
                           f'<small>{_esc(hora[:5])}</small></span></div>')
         cuerpo = "".join(partes)
-    globo = f'<span class="globo">{n_hoy if n_hoy < 100 else "99+"}</span>' if n_hoy else ""
-    return (f'<details class="hidra-campana"><summary title="Mis notificaciones" '
-            f'aria-label="Mis notificaciones, {n_hoy} hoy">🔔{globo}</summary><div class="panel">'
-            f'<div class="cab">Mis notificaciones<small>Aquí aparece lo que sí quedó guardado en la '
-            f'base. Si un cambio reciente no está en esta lista, no se guardó.</small></div>{cuerpo}</div></details>')
+    return (f'<div class="hidra-campana"><div class="cab">Mis notificaciones<small>Aquí aparece lo que sí '
+            f'quedó guardado en la base. Si un cambio reciente no está en esta lista, no se guardó. '
+            f'Pulse la campana para cerrar.</small></div>{cuerpo}</div>')
 
 
 # ── Cambios sin guardar ──────────────────────────────────────────────────────
@@ -212,7 +240,7 @@ def _html_pendientes() -> str:
 # ── Capa ─────────────────────────────────────────────────────────────────────
 
 def _html_capa() -> str:
-    return _CSS + _html_campana() + _html_cartel() + _html_pendientes()
+    return (f'{_CSS}<div class="hidra-capa">{_html_campana()}{_html_cartel()}{_html_pendientes()}</div>')
 
 
 def iniciar_capa():
@@ -222,6 +250,8 @@ def iniciar_capa():
     contenido = _html_capa()       # antes de st.empty(), que borra lo que hay en pantalla
     espacio = st.empty()
     espacio.markdown(contenido, unsafe_allow_html=True)
+    # Va justo después de la capa: el CSS lo ubica en la esquina por esa posición
+    st.button("🔔", key="_campana", on_click=_alternar_campana)
     return espacio, contenido
 
 
