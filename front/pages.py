@@ -44,7 +44,9 @@ from data.mongo.usuarios_repo import actualizar_password, crear_usuario, listar_
 from data.mongo.casos_repo import conectar_sheet_casos, guardar_borrador, cargar_borrador, eliminar_borrador
 from service.auth_service import verificar_credenciales, logout
 from front.styles import inyectar_css_selector
-from front.edicion import tabla_editable, panel_eliminacion, mostrar_flash
+from front.edicion import tabla_editable, panel_eliminacion, selector_estable, preparar_modo_edicion
+from front.notificaciones import notificar
+from data.mongo.admin_repo import registrar_auditoria
 
 
 def login_page():
@@ -4022,6 +4024,8 @@ def formulario_casos(tipo="individual"):
                     errores.append(f"Debe seleccionar una respuesta para: {_nombre_imp}")
 
         if errores:
+            notificar("error", "La OT todavía NO se ha registrado",
+                      [f"Falta corregir {len(errores)} dato(s):"] + errores)
             st.error("❌ Por favor corrija los siguientes errores:")
             for e in errores: st.write(f"   • {e}")
         else:
@@ -4312,6 +4316,19 @@ def formulario_casos(tipo="individual"):
                     st.session_state.verificaciones = []
                     eliminar_borrador(st.session_state.username, tipo)
                     st.session_state[f"borrador_cargado_{tipo}"] = False
+                    registrar_auditoria(hoja_casos.coleccion.database, "registrar",
+                                        st.session_state.username, tipo=tipo,
+                                        coleccion=hoja_casos.nombre, id_registro=str(id_caso),
+                                        ot_te=ot_te.strip())
+                    notificar("success", f"{ot_te} quedó registrada", [
+                        f"{_n} {_txt}" for _n, _txt in [
+                            (hechos_guardados, "hecho(s) de riesgo"),
+                            (perfiles_guardados, "perfil(es) antiguo(s)"),
+                            (pa_guardados, "perfil(es) actual(es)"),
+                            (antecedentes_guardados, "antecedente(s)"),
+                            (desp_guardados, "desplazamiento(s)"),
+                            (ver_guardados, "verificación(es)"),
+                        ] if _n])
                     st.success(f"✅ Caso **{ot_te}** registrado en {label_badge}!")
                     if hechos_guardados        > 0: st.info(f"⚠️ {hechos_guardados} hecho(s) de riesgo registrados")
                     if perfiles_guardados      > 0: st.info(f"🧑‍🤝‍🧑 {perfiles_guardados} perfil(es) registrados")
@@ -4336,6 +4353,9 @@ def formulario_casos(tipo="individual"):
                     - **Fecha:** {timestamp}
                     """)
             except Exception as e:
+                notificar("error", f"{ot_te} NO se registró completa", [
+                    "Ocurrió un error al guardar. Lo diligenciado sigue en el formulario; "
+                    "tome captura de este mensaje y avise al administrador antes de reintentar.", str(e)])
                 st.error(f"❌ Error al guardar: {str(e)}")
 
     st.markdown("---")
@@ -4347,7 +4367,6 @@ def panel_visualizacion():
         st.error("⛔ Acceso restringido a administradores."); return
     import io
     st.title("📊 Casos Registrados"); st.markdown("---")
-    mostrar_flash()
     tab_ind, tab_col = st.tabs(["👤 Individual", "👥 Colectivo"])
     for tab, tipo in [(tab_ind, "individual"), (tab_col, "colectivo")]:
         with tab:
@@ -4359,12 +4378,13 @@ def panel_visualizacion():
             _hijos = [hoja_hechos, hoja_perfiles, hoja_antecedentes_v, hoja_perfiles_actuales_v,
                       hoja_desplazamientos_v, hoja_verificaciones_v, hoja_instancias_comunes_v,
                       hoja_otras_orgs_v]
+            preparar_modo_edicion(tipo)
             modo_edicion = st.toggle("✏️ Modo edición", key=f"modo_edicion_{tipo}",
                                      help="Permite modificar las casillas. Cada cambio se revisa y confirma antes de guardarse.")
 
-            def _tabla(df_mostrar, proxy, etiqueta, _tipo=tipo, _modo=modo_edicion, _hijos=_hijos):
+            def _tabla(df_mostrar, proxy, etiqueta, filtro=None, _tipo=tipo, _modo=modo_edicion, _hijos=_hijos):
                 if _modo:
-                    tabla_editable(df_mostrar, proxy, _tipo, etiqueta, proxies_hijos=_hijos)
+                    tabla_editable(df_mostrar, proxy, _tipo, etiqueta, proxies_hijos=_hijos, filtro=filtro)
                 else:
                     st.dataframe(df_mostrar, use_container_width=True, hide_index=True)
 
@@ -4407,15 +4427,15 @@ def panel_visualizacion():
                     c3.metric("Municipios",    df["Municipio"].nunique()    if "Municipio"    in df.columns else 0)
                     c4.metric("Riesgo Alto",   df["Nivel de Riesgo"].isin(["EXTREMO","EXTRAORDINARIO"]).sum() if "Nivel de Riesgo" in df.columns else 0)
                     col1,col2,col3 = st.columns(3)
-                    with col1: depto      = st.selectbox("Departamento",    ["Todos"]+sorted(df["Departamento"].unique().tolist())   if "Departamento"  in df.columns else ["Todos"], key=f"depto_{tipo}")
-                    with col2: riesgo     = st.selectbox("Nivel de Riesgo", ["Todos"]+sorted(df["Nivel de Riesgo"].unique().tolist()) if "Nivel de Riesgo" in df.columns else ["Todos"], key=f"riesgo_{tipo}")
-                    with col3: analista_f = st.selectbox("Analista",        ["Todos"]+sorted(df["Analista"].unique().tolist())       if "Analista"      in df.columns else ["Todos"], key=f"analista_{tipo}")
+                    with col1: depto      = selector_estable("Departamento",    ["Todos"]+sorted(df["Departamento"].unique().tolist())   if "Departamento"  in df.columns else ["Todos"], key=f"depto_{tipo}")
+                    with col2: riesgo     = selector_estable("Nivel de Riesgo", ["Todos"]+sorted(df["Nivel de Riesgo"].unique().tolist()) if "Nivel de Riesgo" in df.columns else ["Todos"], key=f"riesgo_{tipo}")
+                    with col3: analista_f = selector_estable("Analista",        ["Todos"]+sorted(df["Analista"].unique().tolist())       if "Analista"      in df.columns else ["Todos"], key=f"analista_{tipo}")
                     df_f = df.copy()
                     if depto      != "Todos" and "Departamento"    in df.columns: df_f = df_f[df_f["Departamento"]    == depto]
                     if riesgo     != "Todos" and "Nivel de Riesgo" in df.columns: df_f = df_f[df_f["Nivel de Riesgo"] == riesgo]
                     if analista_f != "Todos" and "Analista"        in df.columns: df_f = df_f[df_f["Analista"]        == analista_f]
                     st.subheader(f"📋 Resultados ({len(df_f)} casos)")
-                    _tabla(df_f, hoja_casos, "Casos")
+                    _tabla(df_f, hoja_casos, "Casos", filtro=(depto, riesgo, analista_f))
                 else: st.info(f"📭 No hay casos {tipo}s registrados")
 
             with sub2:
@@ -4424,9 +4444,9 @@ def panel_visualizacion():
                     c1.metric("Total Hechos",    len(df_h))
                     c2.metric("Tipos distintos",  df_h["Tipo de Hecho"].nunique() if "Tipo de Hecho" in df_h.columns else 0)
                     c3.metric("Casos con hechos", df_h["ID_Caso"].nunique()       if "ID_Caso"       in df_h.columns else 0)
-                    tipo_f = st.selectbox("Filtrar por Tipo", ["Todos"]+sorted(df_h["Tipo de Hecho"].unique().tolist()) if "Tipo de Hecho" in df_h.columns else ["Todos"], key=f"tipo_hecho_{tipo}")
+                    tipo_f = selector_estable("Filtrar por Tipo", ["Todos"]+sorted(df_h["Tipo de Hecho"].unique().tolist()) if "Tipo de Hecho" in df_h.columns else ["Todos"], key=f"tipo_hecho_{tipo}")
                     df_hf = df_h[df_h["Tipo de Hecho"] == tipo_f].copy() if tipo_f != "Todos" else df_h.copy()
-                    _tabla(df_hf, hoja_hechos, "Hechos")
+                    _tabla(df_hf, hoja_hechos, "Hechos", filtro=tipo_f)
                 else: st.info("📭 No hay hechos de riesgo registrados")
 
             with sub3:
@@ -4458,9 +4478,9 @@ def panel_visualizacion():
                     c1, c2 = st.columns(2)
                     c1.metric("Total Desplazamientos", len(df_d))
                     c2.metric("Casos con desplazamiento", df_d["ID_Caso"].nunique() if "ID_Caso" in df_d.columns else 0)
-                    motivo_f = st.selectbox("Filtrar por Motivo", ["Todos"] + sorted(df_d["Motivo Desplazamiento"].unique().tolist()) if "Motivo Desplazamiento" in df_d.columns else ["Todos"], key=f"motivo_desp_{tipo}")
+                    motivo_f = selector_estable("Filtrar por Motivo", ["Todos"] + sorted(df_d["Motivo Desplazamiento"].unique().tolist()) if "Motivo Desplazamiento" in df_d.columns else ["Todos"], key=f"motivo_desp_{tipo}")
                     df_df = df_d[df_d["Motivo Desplazamiento"] == motivo_f].copy() if motivo_f != "Todos" else df_d.copy()
-                    _tabla(df_df, hoja_desplazamientos_v, "Desplazamientos")
+                    _tabla(df_df, hoja_desplazamientos_v, "Desplazamientos", filtro=motivo_f)
                 else: st.info("📭 No hay desplazamientos registrados")
 
             with sub7:
@@ -4468,9 +4488,9 @@ def panel_visualizacion():
                     c1, c2 = st.columns(2)
                     c1.metric("Total Verificaciones", len(df_ver))
                     c2.metric("Casos con verificación", df_ver["ID_Caso"].nunique() if "ID_Caso" in df_ver.columns else 0)
-                    fuente_f = st.selectbox("Filtrar por Fuente", ["Todos"] + sorted(df_ver["Fuente Verificacion"].unique().tolist()) if "Fuente Verificacion" in df_ver.columns else ["Todos"], key=f"fuente_ver_{tipo}")
+                    fuente_f = selector_estable("Filtrar por Fuente", ["Todos"] + sorted(df_ver["Fuente Verificacion"].unique().tolist()) if "Fuente Verificacion" in df_ver.columns else ["Todos"], key=f"fuente_ver_{tipo}")
                     df_verf = df_ver[df_ver["Fuente Verificacion"] == fuente_f].copy() if fuente_f != "Todos" else df_ver.copy()
-                    _tabla(df_verf, hoja_verificaciones_v, "Verificaciones")
+                    _tabla(df_verf, hoja_verificaciones_v, "Verificaciones", filtro=fuente_f)
                 else: st.info("📭 No hay verificaciones registradas")
 
             with sub8:
@@ -4478,9 +4498,9 @@ def panel_visualizacion():
                     c1, c2 = st.columns(2)
                     c1.metric("Total Instancias", len(df_ic))
                     c2.metric("Perfiles con instancias", df_ic["ID_Perfil_Actual"].nunique() if "ID_Perfil_Actual" in df_ic.columns else 0)
-                    inst_f = st.selectbox("Filtrar por Instancia", ["Todos"] + sorted(df_ic["Instancias Partido"].dropna().unique().tolist()) if "Instancias Partido" in df_ic.columns else ["Todos"], key=f"inst_f_{tipo}")
+                    inst_f = selector_estable("Filtrar por Instancia", ["Todos"] + sorted(df_ic["Instancias Partido"].dropna().unique().tolist()) if "Instancias Partido" in df_ic.columns else ["Todos"], key=f"inst_f_{tipo}")
                     df_icf = df_ic[df_ic["Instancias Partido"] == inst_f].copy() if inst_f != "Todos" else df_ic.copy()
-                    _tabla(df_icf, hoja_instancias_comunes_v, "Instancias Comunes")
+                    _tabla(df_icf, hoja_instancias_comunes_v, "Instancias Comunes", filtro=inst_f)
                 else: st.info("📭 No hay registros de instancias en Partido Comunes")
 
             with sub9:
@@ -4488,9 +4508,9 @@ def panel_visualizacion():
                     c1, c2 = st.columns(2)
                     c1.metric("Total Organizaciones", len(df_oo))
                     c2.metric("Perfiles con org.", df_oo["ID_Perfil_Actual"].nunique() if "ID_Perfil_Actual" in df_oo.columns else 0)
-                    tipo_org_f = st.selectbox("Filtrar por Tipo", ["Todos"] + sorted(df_oo["Tipo Org"].dropna().unique().tolist()) if "Tipo Org" in df_oo.columns else ["Todos"], key=f"tipo_org_f_{tipo}")
+                    tipo_org_f = selector_estable("Filtrar por Tipo", ["Todos"] + sorted(df_oo["Tipo Org"].dropna().unique().tolist()) if "Tipo Org" in df_oo.columns else ["Todos"], key=f"tipo_org_f_{tipo}")
                     df_oof = df_oo[df_oo["Tipo Org"] == tipo_org_f].copy() if tipo_org_f != "Todos" else df_oo.copy()
-                    _tabla(df_oof, hoja_otras_orgs_v, "Otras Orgs")
+                    _tabla(df_oof, hoja_otras_orgs_v, "Otras Orgs", filtro=tipo_org_f)
                 else: st.info("📭 No hay registros de otras organizaciones")
 
             with sub10:
