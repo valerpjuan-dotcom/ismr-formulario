@@ -59,6 +59,30 @@ def listar_auditoria(db, limite: int = 300) -> list:
         return []
 
 
+def listar_actividad_usuario(db, usuario: str, colecciones_casos: dict,
+                             limite: int = 100) -> list | None:
+    """Lo que ha hecho un usuario, de lo más reciente a lo más antiguo.
+    Incluye las OT que registró antes de que existiera la auditoría.
+    Retorna None si no se pudo consultar."""
+    try:
+        items = list(db[COL_AUDITORIA].find({"usuario": usuario}, {"_id": 0})
+                     .sort("fecha", -1).limit(limite))
+        ya = {(a.get("tipo"), a.get("id_registro")) for a in items if a.get("accion") == "registrar"}
+        for tipo, nombre in colecciones_casos.items():
+            for c in (db[nombre].find({"Usuario Analista": usuario},
+                                      {"_id": 0, "ID_Caso": 1, "OT-TE": 1, "Timestamp": 1})
+                      .sort("Timestamp", -1).limit(limite)):
+                if (tipo, str(c.get("ID_Caso"))) not in ya:
+                    items.append({"fecha": str(c.get("Timestamp", "")), "accion": "registrar",
+                                  "tipo": tipo, "coleccion": nombre, "ot_te": c.get("OT-TE", ""),
+                                  "id_registro": str(c.get("ID_Caso"))})
+        items.sort(key=lambda a: str(a.get("fecha", "")), reverse=True)
+        return items[:limite]
+    except Exception:
+        logger.exception("No se pudo leer la actividad del usuario")
+        return None
+
+
 # ── Edición ──────────────────────────────────────────────────────────────────
 
 def aplicar_cambios(proxy, cambios: list, usuario: str, tipo: str,
@@ -73,12 +97,12 @@ def aplicar_cambios(proxy, cambios: list, usuario: str, tipo: str,
     se reporta como conflicto en lugar de sobrescribirla).
 
     proxies_hijos: si se edita el OT-TE de un caso, se propaga a estos.
-    Retorna {"ok": int, "conflictos": [..], "errores": [..]}.
+    Retorna {"ok": int, "aplicados": [cambios guardados], "conflictos": [..], "errores": [..]}.
     """
     col = proxy.coleccion
     db = col.database
     campo_id = proxy.campo_id
-    resultado = {"ok": 0, "conflictos": [], "errores": []}
+    resultado = {"ok": 0, "aplicados": [], "conflictos": [], "errores": []}
 
     for c in cambios:
         filtro = {campo_id: {"$in": _variantes(c["id"])},
@@ -95,10 +119,11 @@ def aplicar_cambios(proxy, cambios: list, usuario: str, tipo: str,
 
         if r.matched_count == 0:
             resultado["conflictos"].append(
-                f"{campo_id} {c['id']} / {c['campo']}: otro usuario lo modificó o eliminó; recargue y vuelva a intentar.")
+                f"{campo_id} {c['id']} / {c['campo']}: otro usuario lo modificó o eliminó. Revise el valor actual y vuelva a guardar.")
             continue
 
         resultado["ok"] += 1
+        resultado["aplicados"].append(c)
         registrar_auditoria(db, "editar", usuario, tipo=tipo, coleccion=col.name,
                             id_registro=str(c["id"]), ot_te=str(c.get("ot_te", "")),
                             campo=c["campo"], antes=str(c["antes"]), despues=str(c["despues"]))
