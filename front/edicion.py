@@ -228,30 +228,103 @@ def _avisar(ok: bool, titulo: str, mensaje: str):
     notificar("success" if ok else "error", titulo if ok else "No se completó la acción", [mensaje])
 
 
+def _anotar(key: str):
+    st.session_state[f"_val_{key}"] = st.session_state[key]
+
+
+def recordar(key: str, inicial) -> dict:
+    """Argumentos para un control que debe conservar su valor aunque deje de estar en
+    pantalla (Streamlit olvida los que no se dibujan): st.radio(..., **recordar(k, v)).
+    El valor vigente se guarda aparte y se repone cuando el control reaparece."""
+    ss = st.session_state
+    corrida, dibujados = ss.get("_corrida", 0), ss.setdefault("_dibujados", {})
+    valor = ss.setdefault(f"_val_{key}", inicial)
+    if dibujados.get(key, -1) < corrida - 1 or ss.get(key) != valor:
+        ss[key] = valor
+    dibujados[key] = corrida
+    return {"key": key, "on_change": _anotar, "args": (key,)}
+
+
 def selector_estable(etiqueta: str, opciones: list, key: str, conservar: bool = True):
     """st.selectbox que conserva lo elegido aunque cambien las opciones (Streamlit
     lo reinicia cuando otro usuario agrega datos y la lista ya no es igual).
     conservar: si lo elegido dejó de existir, mantenerlo (filtros) o volver a la
     primera opción (selectores de registros)."""
-    opciones = list(opciones)
-    actual = st.session_state.get(key)
-    if actual is not None and actual not in opciones:
+    ss, opciones = st.session_state, list(opciones)
+    valor = ss.setdefault(f"_val_{key}", opciones[0])
+    if valor not in opciones:
         if conservar:
-            opciones.append(actual)
+            opciones.append(valor)
         else:
-            actual = opciones[0]
-    marca = f"_ops_{key}"
-    if actual is not None and st.session_state.get(marca) != opciones:
-        st.session_state[key] = actual
-    st.session_state[marca] = opciones
-    return st.selectbox(etiqueta, opciones, key=key)
+            valor = ss[f"_val_{key}"] = opciones[0]
+    if ss.get(f"_ops_{key}") != opciones:
+        ss[f"_ops_{key}"] = opciones
+        ss[key] = valor
+    return st.selectbox(etiqueta, opciones, **recordar(key, valor))
 
 
-def preparar_modo_edicion(tipo: str):
+def valor_selector(key: str):
+    """Último valor elegido en un selector_estable, aunque ahora no esté en pantalla."""
+    return st.session_state.get(f"_val_{key}")
+
+
+class ErrorLectura(Exception):
+    """La base no respondió. No debe confundirse con una tabla vacía."""
+
+
+_SEG_LECTURA = 60
+
+
+def leer_tabla(proxy, fresca: bool = False) -> pd.DataFrame:
+    """Registros de una tabla. Se reutilizan hasta por un minuto para que editar una
+    casilla no obligue a releer la base; al guardar, añadir o eliminar se releen.
+    No hay riesgo de pisar a otro usuario: aplicar_cambios() compara contra la base."""
+    lecturas = st.session_state.setdefault("_lecturas", {})
+    previa = lecturas.get(proxy.nombre)
+    if previa and not fresca and time.time() - previa[0] < _SEG_LECTURA:
+        return previa[1]
+    try:
+        df = pd.DataFrame([proxy._completar_cabeceras(d) for d in proxy.coleccion.find({}, {"_id": 0})])
+    except Exception as e:
+        if previa and not fresca:
+            # Falla momentánea: seguir trabajando con lo ya leído y reintentar en 10 s
+            lecturas[proxy.nombre] = (time.time() - _SEG_LECTURA + 10, previa[1])
+            return previa[1]
+        raise ErrorLectura(str(e)[:200]) from e
+    lecturas[proxy.nombre] = (time.time(), df)
+    return df
+
+
+def interruptor_edicion(tipo: str) -> bool:
     """Al volver a Ver Datos con cambios pendientes, reabre el modo edición."""
-    key = f"modo_edicion_{tipo}"
-    if key not in st.session_state:
-        st.session_state[key] = any(v for (t, _), v in borradores_edicion().items() if t == tipo)
+    ss, key = st.session_state, f"modo_edicion_{tipo}"
+    recien_llegado = ss.get("_dibujados", {}).get(key, -1) < ss.get("_corrida", 0) - 1
+    if recien_llegado and any(v for (t, _), v in borradores_edicion().items() if t == tipo):
+        ss[f"_val_{key}"] = True
+    return st.toggle("✏️ Modo edición", **recordar(key, False),
+                     help="Permite modificar las casillas. Cada cambio se revisa y confirma antes de guardarse.")
+
+
+def conservar_formularios(tipo: str, etiqueta: str):
+    """Guarda lo escrito en los formularios de añadir de la sección abierta y lo repone
+    al volver a ella: un registro a medio llenar no se pierde por mirar otra sección.
+    Llamar antes de dibujar la sección, y formularios_listos() al terminar."""
+    ss = st.session_state
+    prefijo = f"gen_{tipo}_" if etiqueta.startswith("🗑️") else f"add_{tipo}_{etiqueta}_"
+    guardados, corrida = ss.setdefault("_formularios", {}), ss.get("_corrida", 0)
+    sigue_abierta = ss.get("_form_abierto") == (prefijo, corrida - 1)
+    if sigue_abierta:
+        guardados[prefijo] = {k: ss[k] for k in list(ss.keys())
+                              if isinstance(k, str) and k.startswith(prefijo)
+                              and "_btn_" not in k and not k.endswith("_v")}
+    if not sigue_abierta or ss.get("_form_listo") != corrida - 1:
+        for k, v in guardados.get(prefijo, {}).items():
+            ss[k] = v
+    ss["_form_abierto"] = (prefijo, corrida)
+
+
+def formularios_listos():
+    st.session_state["_form_listo"] = st.session_state.get("_corrida", 0)
 
 
 def _refrescar_tablas():
@@ -342,7 +415,7 @@ def _panel_checklist(campos: list, campo_id: str, tipo: str, etiqueta: str, esta
         idx = nombres[sel]
         id_reg = _texto(base.at[idx, campo_id])
         campo = campos[0] if len(campos) == 1 else st.radio(
-            "Campo", campos, horizontal=True, key=f"{prefijo}_campo")
+            "Campo", campos, horizontal=True, **recordar(f"{prefijo}_campo", campos[0]))
         if len(campos) == 1:
             st.markdown(f"**{campo}**")
 
@@ -387,7 +460,8 @@ def _montar_tabla(estado: dict, fresco: pd.DataFrame, campo_id: str, filtro, pen
 
 
 def tabla_editable(df_vista: pd.DataFrame, proxy, tipo: str, etiqueta: str,
-                   proxies_hijos: list | None = None, filtro=None):
+                   proxies_hijos: list | None = None, filtro=None,
+                   df_total: pd.DataFrame | None = None):
     """Muestra df_vista como tabla editable. Los cambios no se guardan hasta
     que el administrador los revisa y confirma.
 
@@ -395,12 +469,19 @@ def tabla_editable(df_vista: pd.DataFrame, proxy, tipo: str, etiqueta: str,
     recibe. Por eso se le entrega una foto fija ("mostrado") que solo se renueva
     cuando hace falta; lo ya guardado se lleva en "base". Así, al guardar, el
     usuario sigue en la misma fila y columna, y si otra persona modifica la base
-    no se pierden los cambios pendientes."""
+    no se pierden los cambios pendientes.
+
+    df_total: la tabla sin filtrar; de ahí se toman las filas con cambios sin
+    guardar que el filtro actual ocultaría."""
     clave = (tipo, etiqueta)
     pendientes_todos = borradores_edicion()
     pendientes = pendientes_todos.get(clave, [])
     estado = st.session_state.setdefault("_tablas_edicion", {}).setdefault(
         (st.session_state.get("username"), tipo, etiqueta), {})
+    if pendientes and df_total is not None and not df_total.empty:
+        con_cambios = {_texto(c["id"]) for c in pendientes}
+        df_vista = df_total[df_total.index.isin(df_vista.index)
+                            | df_total[proxy.campo_id].map(_texto).isin(con_cambios)]
     key_editor = lambda: f"editor_{tipo}_{etiqueta}_{estado.get('version', 0)}"
 
     montada = "base" in estado and key_editor() in st.session_state
@@ -799,7 +880,7 @@ def _widget_campo(campo: str, valores: dict, existentes: list, k, tipo: str):
         valor = st.selectbox(campo, [_SIN_DATO] + opciones, key=k(campo))
         return "" if valor == _SIN_DATO else valor
     if _es_numerica(campo, existentes):
-        return int(st.number_input(campo, min_value=0, step=1, value=0, key=k(campo)))
+        return int(st.number_input(campo, min_value=0, step=1, key=k(campo)))
     return st.text_input(campo, key=k(campo)).strip()
 
 
@@ -814,7 +895,7 @@ def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
 
     with st.expander(f"➕ Añadir {nombre_tabla} a una OT existente"):
         db = proxy.coleccion.database
-        casos = _proxy_casos(tipo, db).get_all_records()
+        casos = leer_tabla(_proxy_casos(tipo, db)).to_dict("records")
         ots = sorted({str(c.get("OT-TE")) for c in casos if c.get("OT-TE")})
         if not ots:
             st.info("No hay casos registrados.")
@@ -826,7 +907,7 @@ def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
         caso = next(c for c in casos if str(c.get("OT-TE")) == ot)
         id_caso = _nativo(caso.get("ID_Caso"))
 
-        df_ex = df_existente if df_existente is not None else pd.DataFrame(proxy.get_all_records())
+        df_ex = df_existente if df_existente is not None else leer_tabla(proxy)
         if not df_ex.empty and "ID_Caso" in df_ex.columns:
             ya = int((df_ex["ID_Caso"].astype(str) == str(id_caso)).sum())
             st.caption(f"Esta OT ya tiene {ya} registro(s) en {nombre_tabla}.")
@@ -835,7 +916,7 @@ def formulario_agregar(proxy, tipo: str, etiqueta: str, proxies_hijos: list,
         id_pa = None
         if "ID_Perfil_Actual" in proxy.cabeceras and campo_id != "ID_Perfil_Actual":
             ppa = next((p for p in proxies_hijos if p.campo_id == "ID_Perfil_Actual"), None)
-            pas = [r for r in (ppa.get_all_records() if ppa else [])
+            pas = [r for r in (leer_tabla(ppa).to_dict("records") if ppa else [])
                    if str(r.get("ID_Caso")) == str(id_caso)]
             if not pas:
                 st.warning("Esta OT no tiene Perfil Actual. Añádalo primero en 🎯 Perfil Actual.")
