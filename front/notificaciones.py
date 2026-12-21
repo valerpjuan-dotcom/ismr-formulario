@@ -17,7 +17,7 @@ import streamlit as st
 
 from configuration.settings import TAB_NOMBRES
 from data.mongo.admin_repo import listar_actividad_usuario
-from data.mongo.casos_repo import _conectar_db
+from data.mongo.casos_repo import _get_client
 
 _BOGOTA = ZoneInfo("America/Bogota")
 
@@ -106,6 +106,9 @@ def notificar(nivel: str, titulo: str, lineas: list | None = None) -> None:
     st.session_state["_cartel"] = {"n": n, "nivel": nivel, "titulo": titulo,
                                    "lineas": lineas, "ts": time.time()}
     st.session_state.pop("_notif_cache", None)
+    # Algo cambió en la base: marcar las tablas leídas como vencidas para releerlas
+    st.session_state["_lecturas"] = {t: (0, df) for t, (_, df) in
+                                     st.session_state.get("_lecturas", {}).items()}
 
 
 def _html_cartel() -> str:
@@ -148,13 +151,16 @@ def _actividad(usuario: str):
     cache = st.session_state.get("_notif_cache")
     if cache and cache[0] == usuario and time.time() - cache[1] < _SEG_CACHE:
         return cache[2]
-    db = _conectar_db()
-    if db is None:
-        return None
-    casos = {t: f"casos_{TAB_NOMBRES[t]['casos'].lower()}" for t in TAB_NOMBRES}
-    items = listar_actividad_usuario(db, usuario, casos)
-    if items is not None:
-        st.session_state["_notif_cache"] = (usuario, time.time(), items)
+    # Sin _conectar_db(): su mensaje de error empujaría toda la página hacia abajo
+    try:
+        db = _get_client()[st.secrets["mongodb"].get("db_name", "ismr")]
+        casos = {t: f"casos_{TAB_NOMBRES[t]['casos'].lower()}" for t in TAB_NOMBRES}
+        items = listar_actividad_usuario(db, usuario, casos)
+    except Exception:
+        items = None
+    # Si la base no responde, se reintenta en 10 s y no con cada casilla editada
+    espera = 0 if items is not None else _SEG_CACHE - 10
+    st.session_state["_notif_cache"] = (usuario, time.time() - espera, items)
     return items
 
 
@@ -211,8 +217,10 @@ def _html_capa() -> str:
 
 def iniciar_capa():
     """Llamar antes de dibujar la pantalla. Devuelve el espacio reservado."""
+    # Número de actualización de la página: permite saber qué estaba en pantalla antes
+    st.session_state["_corrida"] = st.session_state.get("_corrida", 0) + 1
+    contenido = _html_capa()       # antes de st.empty(), que borra lo que hay en pantalla
     espacio = st.empty()
-    contenido = _html_capa()
     espacio.markdown(contenido, unsafe_allow_html=True)
     return espacio, contenido
 
