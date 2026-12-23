@@ -404,8 +404,10 @@ def _render_pa_form(pa, tipo, idx, es_reincorporado, es_familiar_reincorporado, 
                         st.selectbox("MUNICIPIO", _mun_opts_n, index=0, key=f"pa_mun_org_{sfx}_new")
                     col_ai_n, col_af_n = st.columns(2)
                     with col_ai_n:
-                        st.number_input("AÑO INICIO ACTIVIDAD", min_value=1990, max_value=2099,
-                                        value=None, step=1, key=f"pa_anio_ini_org_{sfx}_new")
+                        _opts_anio_ini = (["Seleccione...", "NO REPORTA"]
+                                          + [str(a) for a in range(datetime.now(tz=_BOGOTA).year, 1989, -1)])
+                        st.selectbox("AÑO INICIO ACTIVIDAD", _opts_anio_ini, index=0,
+                                     key=f"pa_anio_ini_org_{sfx}_new")
                     with col_af_n:
                         st.text_input(
                             "AÑO FINALIZACIÓN DE LA ACTIVIDAD (año finalizado, presente o no reporta)",
@@ -421,7 +423,7 @@ def _render_pa_form(pa, tipo, idx, es_reincorporado, es_familiar_reincorporado, 
                         _oo_rol    = st.session_state.get(f"pa_rol_org_{sfx}_new", "")
                         _oo_dep    = st.session_state.get(f"pa_dep_org_{sfx}_new", "Seleccione...")
                         _oo_mun    = st.session_state.get(f"pa_mun_org_{sfx}_new", "Seleccione...")
-                        _oo_ai     = st.session_state.get(f"pa_anio_ini_org_{sfx}_new")
+                        _oo_ai     = st.session_state.get(f"pa_anio_ini_org_{sfx}_new", "Seleccione...")
                         _oo_af     = st.session_state.get(f"pa_anio_fin_org_{sfx}_new", "")
                         _oo_amb    = st.session_state.get(f"pa_amb_{sfx}_new", "Seleccione...")
                         st.session_state[_oo_key].append({
@@ -431,7 +433,7 @@ def _render_pa_form(pa, tipo, idx, es_reincorporado, es_familiar_reincorporado, 
                             "rol_org":          _oo_rol,
                             "departamento_org": _oo_dep    if _oo_dep    != "Seleccione..." else "",
                             "municipio_org":    _oo_mun    if _oo_mun    != "Seleccione..." else "",
-                            "anio_inicio_org":  str(int(_oo_ai)) if _oo_ai is not None else "",
+                            "anio_inicio_org":  _oo_ai     if _oo_ai     != "Seleccione..." else "",
                             "anio_fin_org":     str(_oo_af),
                             "ambito_org":       _oo_amb    if _oo_amb    != "Seleccione..." else "",
                         })
@@ -2279,40 +2281,45 @@ def formulario_casos(tipo="individual"):
                             min_value=1950, max_value=2026, step=1,
                             value=int(perfil["anio_ingreso"]) if str(perfil.get("anio_ingreso","")).isdigit() else 2000,
                             key=f"ep_anio_{tipo}_{i}")
-                        _bloques = ["Seleccione..."] + list(_ESTRUCTURAS.keys())
-                        ep_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *", _bloques,
-                            index=_bloques.index(perfil.get("bloque","Seleccione..."))
-                                  if perfil.get("bloque","") in _bloques else 0,
-                            key=f"ep_bloque_{tipo}_{i}")
+                        # Privado de la libertad: no aplican bloque, estructura, lugar ni rol
+                        ep_mostrar_libertad = (ep_modo == "Privado de la libertad")
+                        ep_bloque = ep_estructura = ep_lugar = ""
+                        if not ep_mostrar_libertad:
+                            _bloques = ["Seleccione..."] + list(_ESTRUCTURAS.keys())
+                            ep_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *", _bloques,
+                                index=_bloques.index(perfil.get("bloque","Seleccione..."))
+                                      if perfil.get("bloque","") in _bloques else 0,
+                                key=f"ep_bloque_{tipo}_{i}")
                     with pc2:
-                        ep_estructura = "Seleccione..."
-                        if ep_bloque != "Seleccione...":
-                            _ops_est = _ESTRUCTURAS[ep_bloque]
-                            ep_estructura = st.selectbox("ESTRUCTURA *", _ops_est,
-                                index=_ops_est.index(perfil.get("estructura",""))
-                                      if perfil.get("estructura","") in _ops_est else 0,
-                                key=f"ep_estructura_{tipo}_{i}")
-                        ep_lugar = st.selectbox("LUGAR DE ACREDITACIÓN *", _LUGAR_ACREDITACION,
-                            index=_LUGAR_ACREDITACION.index(perfil.get("lugar_acreditacion","Seleccione..."))
-                                  if perfil.get("lugar_acreditacion","") in _LUGAR_ACREDITACION else 0,
-                            key=f"ep_lugar_{tipo}_{i}")
+                        if not ep_mostrar_libertad:
+                            ep_estructura = "Seleccione..."
+                            if ep_bloque != "Seleccione...":
+                                _ops_est = _ESTRUCTURAS[ep_bloque]
+                                ep_estructura = st.selectbox("ESTRUCTURA *", _ops_est,
+                                    index=_ops_est.index(perfil.get("estructura",""))
+                                          if perfil.get("estructura","") in _ops_est else 0,
+                                    key=f"ep_estructura_{tipo}_{i}")
+                            ep_lugar = st.selectbox("LUGAR DE ACREDITACIÓN *", _LUGAR_ACREDITACION,
+                                index=_LUGAR_ACREDITACION.index(perfil.get("lugar_acreditacion","Seleccione..."))
+                                      if perfil.get("lugar_acreditacion","") in _LUGAR_ACREDITACION else 0,
+                                key=f"ep_lugar_{tipo}_{i}")
 
-                    _rol_actual = [r.strip() for r in perfil.get("rol","").split("|")
-                                   if r.strip() in _ROLES[1:]]
-                    st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
-                    cols_rol_ep = st.columns(2)
-                    ep_rol = [
-                        opcion for j, opcion in enumerate(_ROLES[1:])
-                        if cols_rol_ep[j % 2].checkbox(opcion, value=(opcion in _rol_actual),
-                                                        key=f"ep_rol_{j}_{tipo}_{i}")
-                    ]
+                    ep_rol, ep_otro_rol = [], ""
+                    if not ep_mostrar_libertad:
+                        _rol_actual = [r.strip() for r in perfil.get("rol","").split("|")
+                                       if r.strip() in _ROLES[1:]]
+                        st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
+                        cols_rol_ep = st.columns(2)
+                        ep_rol = [
+                            opcion for j, opcion in enumerate(_ROLES[1:])
+                            if cols_rol_ep[j % 2].checkbox(opcion, value=(opcion in _rol_actual),
+                                                            key=f"ep_rol_{j}_{tipo}_{i}")
+                        ]
 
-                    ep_otro_rol = ""
-                    if "Otro" in ep_rol:
-                        ep_otro_rol = st.text_input("¿QUÉ OTRO ROL?",
-                            value=perfil.get("otro_rol",""), key=f"ep_otro_rol_{tipo}_{i}")
+                        if "Otro" in ep_rol:
+                            ep_otro_rol = st.text_input("¿QUÉ OTRO ROL?",
+                                value=perfil.get("otro_rol",""), key=f"ep_otro_rol_{tipo}_{i}")
 
-                    ep_mostrar_libertad = (ep_modo == "Privado de la libertad")
                     ep_meses = ""
                     ep_inst  = "Seleccione..."
                     if ep_mostrar_libertad:
@@ -2342,7 +2349,7 @@ def formulario_casos(tipo="individual"):
                             if ep_bloque    == "Seleccione...": err_ep.append("El bloque es obligatorio")
                             if ep_estructura== "Seleccione...": err_ep.append("La estructura es obligatoria")
                             if ep_lugar     == "Seleccione...": err_ep.append("El lugar de acreditación es obligatorio")
-                            if len(ep_rol)  == 0:               err_ep.append("El rol es obligatorio")
+                            if not ep_mostrar_libertad and len(ep_rol) == 0:              err_ep.append("El rol es obligatorio")
                             if "Otro" in ep_rol and not ep_otro_rol.strip(): err_ep.append("Especifica el otro rol")
                             if err_ep:
                                 for e in err_ep: st.error(f"• {e}")
@@ -2383,11 +2390,11 @@ def formulario_casos(tipo="individual"):
                     with c1:
                         st.write(f"📋 **Modo de Participación:** {perfil.get('modo_participacion','')}")
                         st.write(f"📅 **Año Ingreso/Traslado/Captura:** {perfil.get('anio_ingreso','')}")
-                        st.write(f"🗺️ **Bloque:** {perfil.get('bloque','')}")
-                        st.write(f"🏗️ **Estructura:** {perfil.get('estructura','')}")
-                        st.write(f"📍 **Lugar de Acreditación:** {perfil.get('lugar_acreditacion','')}")
+                        if perfil.get('bloque'): st.write(f"🗺️ **Bloque:** {perfil.get('bloque','')}")
+                        if perfil.get('estructura'): st.write(f"🏗️ **Estructura:** {perfil.get('estructura','')}")
+                        if perfil.get('lugar_acreditacion'): st.write(f"📍 **Lugar de Acreditación:** {perfil.get('lugar_acreditacion','')}")
                     with c2:
-                        st.write(f"🎭 **Rol/Actividades:** {perfil.get('rol','')}")
+                        if perfil.get('rol'): st.write(f"🎭 **Rol/Actividades:** {perfil.get('rol','')}")
                         if perfil.get('otro_rol'): st.write(f"❓ **Otro Rol:** {perfil.get('otro_rol','')}")
                         if perfil.get('subpoblacion'): st.write(f"👥 **Subpoblación (Índice 1):** {perfil.get('subpoblacion','')}")
                         if perfil.get('meses_privado'): st.write(f"⛓️ **Meses Privado de Libertad:** {perfil.get('meses_privado','')}")
@@ -2409,34 +2416,34 @@ def formulario_casos(tipo="individual"):
                 key=f"p_anio_{tipo}"
                 )
 
-            p_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *",
-                ["Seleccione..."] + list(_ESTRUCTURAS.keys()),
-                key=f"p_bloque_{tipo}")
-
-            p_estructura = "Seleccione..."
-            if p_bloque != "Seleccione...":
-                opciones_estructura = _ESTRUCTURAS[p_bloque]
-                p_estructura = st.selectbox("ESTRUCTURA *", opciones_estructura,
-                    key=f"p_estructura_{tipo}")
-
-            p_lugar_acreditacion = st.selectbox("LUGAR DE ACREDITACIÓN *",
-            _LUGAR_ACREDITACION,
-                key=f"p_lugar_{tipo}")
-
-            st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
-            cols_rol = st.columns(2)
-            p_rol = [
-                opcion for j, opcion in enumerate(_ROLES[1:])
-                if cols_rol[j % 2].checkbox(opcion, key=f"p_rol_{j}_{tipo}")
-            ]
-
-            p_otro_rol = ""
-            p_otro_rol_libre = ""
-            if "Otro" in p_rol:
-                p_otro_rol = st.text_input("¿QUÉ OTRO ROL?", key=f"p_otro_rol_{tipo}")
-                p_otro_rol_libre = p_otro_rol
-
+            # Privado de la libertad: no aplican bloque, estructura, lugar ni rol
             mostrar_libertad = (p_modo == "Privado de la libertad")
+            p_bloque = p_estructura = p_lugar_acreditacion = p_otro_rol = ""
+            p_rol = []
+            if not mostrar_libertad:
+                p_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *",
+                    ["Seleccione..."] + list(_ESTRUCTURAS.keys()),
+                    key=f"p_bloque_{tipo}")
+
+                p_estructura = "Seleccione..."
+                if p_bloque != "Seleccione...":
+                    opciones_estructura = _ESTRUCTURAS[p_bloque]
+                    p_estructura = st.selectbox("ESTRUCTURA *", opciones_estructura,
+                        key=f"p_estructura_{tipo}")
+
+                p_lugar_acreditacion = st.selectbox("LUGAR DE ACREDITACIÓN *",
+                    _LUGAR_ACREDITACION,
+                    key=f"p_lugar_{tipo}")
+
+                st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
+                cols_rol = st.columns(2)
+                p_rol = [
+                    opcion for j, opcion in enumerate(_ROLES[1:])
+                    if cols_rol[j % 2].checkbox(opcion, key=f"p_rol_{j}_{tipo}")
+                ]
+
+                if "Otro" in p_rol:
+                    p_otro_rol = st.text_input("¿QUÉ OTRO ROL?", key=f"p_otro_rol_{tipo}")
 
             p_meses_privado    = ""
             p_tipo_institucion = "Seleccione..."
@@ -2462,7 +2469,7 @@ def formulario_casos(tipo="individual"):
                 if p_bloque      == "Seleccione...": err_p.append("El bloque de operación es obligatorio")
                 if p_estructura  == "Seleccione...": err_p.append("La estructura es obligatoria")
                 if p_lugar_acreditacion == "Seleccione...": err_p.append("El lugar de acreditación es obligatorio")
-                if len(p_rol) == 0:                              err_p.append("El rol es obligatorio")
+                if not mostrar_libertad and len(p_rol) == 0:     err_p.append("El rol es obligatorio")
                 if "Otro" in p_rol and not p_otro_rol.strip():  err_p.append("Especifica el otro rol")
                 if err_p:
                     for e in err_p: st.error(f"• {e}")
@@ -2514,38 +2521,43 @@ def formulario_casos(tipo="individual"):
                             min_value=1950, max_value=2026, step=1,
                             value=int(perfil["anio_ingreso"]) if str(perfil.get("anio_ingreso", "")).isdigit() else 2000,
                             key=f"epc_anio_{tipo}_{i}")
-                        _bloques_col = ["Seleccione..."] + list(_ESTRUCTURAS.keys())
-                        epc_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *", _bloques_col,
-                            index=_bloques_col.index(perfil.get("bloque", "Seleccione..."))
-                                  if perfil.get("bloque", "") in _bloques_col else 0,
-                            key=f"epc_bloque_{tipo}_{i}")
+                        # Privado de la libertad: no aplican bloque, estructura, lugar ni rol
+                        epc_mostrar_libertad = (epc_modo == "Privado de la libertad")
+                        epc_bloque = epc_estructura = epc_lugar = ""
+                        if not epc_mostrar_libertad:
+                            _bloques_col = ["Seleccione..."] + list(_ESTRUCTURAS.keys())
+                            epc_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *", _bloques_col,
+                                index=_bloques_col.index(perfil.get("bloque", "Seleccione..."))
+                                      if perfil.get("bloque", "") in _bloques_col else 0,
+                                key=f"epc_bloque_{tipo}_{i}")
                     with pc2:
-                        epc_estructura = "Seleccione..."
-                        if epc_bloque != "Seleccione...":
-                            _ops_est_col = _ESTRUCTURAS[epc_bloque]
-                            epc_estructura = st.selectbox("ESTRUCTURA *", _ops_est_col,
-                                index=_ops_est_col.index(perfil.get("estructura", ""))
-                                      if perfil.get("estructura", "") in _ops_est_col else 0,
-                                key=f"epc_estructura_{tipo}_{i}")
-                        epc_lugar = st.selectbox("LUGAR DE ACREDITACIÓN *", _LUGAR_ACREDITACION,
-                            index=_LUGAR_ACREDITACION.index(perfil.get("lugar_acreditacion", "Seleccione..."))
-                                  if perfil.get("lugar_acreditacion", "") in _LUGAR_ACREDITACION else 0,
-                            key=f"epc_lugar_{tipo}_{i}")
+                        if not epc_mostrar_libertad:
+                            epc_estructura = "Seleccione..."
+                            if epc_bloque != "Seleccione...":
+                                _ops_est_col = _ESTRUCTURAS[epc_bloque]
+                                epc_estructura = st.selectbox("ESTRUCTURA *", _ops_est_col,
+                                    index=_ops_est_col.index(perfil.get("estructura", ""))
+                                          if perfil.get("estructura", "") in _ops_est_col else 0,
+                                    key=f"epc_estructura_{tipo}_{i}")
+                            epc_lugar = st.selectbox("LUGAR DE ACREDITACIÓN *", _LUGAR_ACREDITACION,
+                                index=_LUGAR_ACREDITACION.index(perfil.get("lugar_acreditacion", "Seleccione..."))
+                                      if perfil.get("lugar_acreditacion", "") in _LUGAR_ACREDITACION else 0,
+                                key=f"epc_lugar_{tipo}_{i}")
 
-                    st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
-                    _rol_actual_col = [r.strip() for r in perfil.get("rol", "").split("|") if r.strip() in _ROLES[1:]]
-                    cols_rol_epc = st.columns(2)
-                    epc_rol = [
-                        opcion for j, opcion in enumerate(_ROLES[1:])
-                        if cols_rol_epc[j % 2].checkbox(opcion, value=(opcion in _rol_actual_col),
-                                                         key=f"epc_rol_{j}_{tipo}_{i}")
-                    ]
-                    epc_otro_rol = ""
-                    if "Otro" in epc_rol:
-                        epc_otro_rol = st.text_input("¿QUÉ OTRO ROL?",
-                            value=perfil.get("otro_rol", ""), key=f"epc_otro_rol_{tipo}_{i}")
+                    epc_rol, epc_otro_rol = [], ""
+                    if not epc_mostrar_libertad:
+                        st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
+                        _rol_actual_col = [r.strip() for r in perfil.get("rol", "").split("|") if r.strip() in _ROLES[1:]]
+                        cols_rol_epc = st.columns(2)
+                        epc_rol = [
+                            opcion for j, opcion in enumerate(_ROLES[1:])
+                            if cols_rol_epc[j % 2].checkbox(opcion, value=(opcion in _rol_actual_col),
+                                                             key=f"epc_rol_{j}_{tipo}_{i}")
+                        ]
+                        if "Otro" in epc_rol:
+                            epc_otro_rol = st.text_input("¿QUÉ OTRO ROL?",
+                                value=perfil.get("otro_rol", ""), key=f"epc_otro_rol_{tipo}_{i}")
 
-                    epc_mostrar_libertad = (epc_modo == "Privado de la libertad")
                     epc_meses = ""
                     epc_inst  = "Seleccione..."
                     if epc_mostrar_libertad:
@@ -2575,7 +2587,7 @@ def formulario_casos(tipo="individual"):
                             if epc_bloque    == "Seleccione...": err_epc.append("El bloque es obligatorio")
                             if epc_estructura== "Seleccione...": err_epc.append("La estructura es obligatoria")
                             if epc_lugar     == "Seleccione...": err_epc.append("El lugar de acreditación es obligatorio")
-                            if len(epc_rol)  == 0:               err_epc.append("El rol es obligatorio")
+                            if not epc_mostrar_libertad and len(epc_rol) == 0:              err_epc.append("El rol es obligatorio")
                             if "Otro" in epc_rol and not epc_otro_rol.strip(): err_epc.append("Especifica el otro rol")
                             if err_epc:
                                 for e in err_epc: st.error(f"• {e}")
@@ -2616,11 +2628,11 @@ def formulario_casos(tipo="individual"):
                     with c1_col:
                         st.write(f"📋 **Modo de Participación:** {perfil.get('modo_participacion', '')}")
                         st.write(f"📅 **Año Ingreso/Traslado/Captura:** {perfil.get('anio_ingreso', '')}")
-                        st.write(f"🗺️ **Bloque:** {perfil.get('bloque', '')}")
-                        st.write(f"🏗️ **Estructura:** {perfil.get('estructura', '')}")
-                        st.write(f"📍 **Lugar de Acreditación:** {perfil.get('lugar_acreditacion', '')}")
+                        if perfil.get('bloque'): st.write(f"🗺️ **Bloque:** {perfil.get('bloque', '')}")
+                        if perfil.get('estructura'): st.write(f"🏗️ **Estructura:** {perfil.get('estructura', '')}")
+                        if perfil.get('lugar_acreditacion'): st.write(f"📍 **Lugar de Acreditación:** {perfil.get('lugar_acreditacion', '')}")
                     with c2_col:
-                        st.write(f"🎭 **Rol/Actividades:** {perfil.get('rol', '')}")
+                        if perfil.get('rol'): st.write(f"🎭 **Rol/Actividades:** {perfil.get('rol', '')}")
                         if perfil.get('otro_rol'): st.write(f"❓ **Otro Rol:** {perfil.get('otro_rol', '')}")
                         if perfil.get('meses_privado'): st.write(f"⛓️ **Meses Privado de Libertad:** {perfil.get('meses_privado', '')}")
                         if perfil.get('tipo_institucion'): st.write(f"🏛️ **Tipo Institución:** {perfil.get('tipo_institucion', '')}")
@@ -2634,26 +2646,29 @@ def formulario_casos(tipo="individual"):
                     _MODOS_PART_COL, key=f"pc_modo_{tipo}")
                 pc_anio = st.number_input("AÑO DE INGRESO, TRASLADO O CAPTURA *",
                     min_value=1950, max_value=2026, step=1, key=f"pc_anio_{tipo}")
-                pc_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *",
-                    ["Seleccione..."] + list(_ESTRUCTURAS.keys()), key=f"pc_bloque_{tipo}")
-                pc_estructura = "Seleccione..."
-                if pc_bloque != "Seleccione...":
-                    _ops_pc = _ESTRUCTURAS[pc_bloque]
-                    pc_estructura = st.selectbox("ESTRUCTURA *", _ops_pc, key=f"pc_estructura_{tipo}")
-                pc_lugar = st.selectbox("LUGAR DE ACREDITACIÓN *", _LUGAR_ACREDITACION,
-                    key=f"pc_lugar_{tipo}")
-
-                st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
-                cols_rol_pc = st.columns(2)
-                pc_rol = [
-                    opcion for j, opcion in enumerate(_ROLES[1:])
-                    if cols_rol_pc[j % 2].checkbox(opcion, key=f"pc_rol_{j}_{tipo}")
-                ]
-                pc_otro_rol = ""
-                if "Otro" in pc_rol:
-                    pc_otro_rol = st.text_input("¿QUÉ OTRO ROL?", key=f"pc_otro_rol_{tipo}")
-
+                # Privado de la libertad: no aplican bloque, estructura, lugar ni rol
                 pc_mostrar_libertad = (pc_modo == "Privado de la libertad")
+                pc_bloque = pc_estructura = pc_lugar = pc_otro_rol = ""
+                pc_rol = []
+                if not pc_mostrar_libertad:
+                    pc_bloque = st.selectbox("SELECCIONE EL BLOQUE DE OPERACIÓN *",
+                        ["Seleccione..."] + list(_ESTRUCTURAS.keys()), key=f"pc_bloque_{tipo}")
+                    pc_estructura = "Seleccione..."
+                    if pc_bloque != "Seleccione...":
+                        _ops_pc = _ESTRUCTURAS[pc_bloque]
+                        pc_estructura = st.selectbox("ESTRUCTURA *", _ops_pc, key=f"pc_estructura_{tipo}")
+                    pc_lugar = st.selectbox("LUGAR DE ACREDITACIÓN *", _LUGAR_ACREDITACION,
+                        key=f"pc_lugar_{tipo}")
+
+                    st.markdown("**ROL/ACTIVIDADES P_ANTIGUO \\***")
+                    cols_rol_pc = st.columns(2)
+                    pc_rol = [
+                        opcion for j, opcion in enumerate(_ROLES[1:])
+                        if cols_rol_pc[j % 2].checkbox(opcion, key=f"pc_rol_{j}_{tipo}")
+                    ]
+                    if "Otro" in pc_rol:
+                        pc_otro_rol = st.text_input("¿QUÉ OTRO ROL?", key=f"pc_otro_rol_{tipo}")
+
                 pc_meses     = ""
                 pc_inst      = "Seleccione..."
                 pc_pabellon  = ""
@@ -2674,7 +2689,7 @@ def formulario_casos(tipo="individual"):
                     if pc_bloque    == "Seleccione...": err_pc.append("El bloque de operación es obligatorio")
                     if pc_estructura== "Seleccione...": err_pc.append("La estructura es obligatoria")
                     if pc_lugar     == "Seleccione...": err_pc.append("El lugar de acreditación es obligatorio")
-                    if len(pc_rol)  == 0:               err_pc.append("El rol es obligatorio")
+                    if not pc_mostrar_libertad and len(pc_rol) == 0: err_pc.append("El rol es obligatorio")
                     if "Otro" in pc_rol and not pc_otro_rol.strip(): err_pc.append("Especifica el otro rol")
                     if err_pc:
                         for e in err_pc: st.error(f"• {e}")
